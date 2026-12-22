@@ -152,9 +152,9 @@ fn admission_then_evidence_reaches_every_independent_witness_under_faults() {
     let c = cast(3);
     let mut s = sim(&c, 30, 20, 400);
     s.run(40);
-    for w in 2..5 {
+    for (w, node) in s.nodes.iter().enumerate().skip(2) {
         for p in 0..2 {
-            assert!(s.nodes[w].is_admitted(p), "witness {w} link {p}");
+            assert!(node.is_admitted(p), "witness {w} link {p}");
         }
     }
     let ev = equivocation(&c, 1);

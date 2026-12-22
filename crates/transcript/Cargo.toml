@@ -7,5 +7,4 @@ license.workspace = true
 
 [dependencies]
 gv-core = { path = "../../crates/core" }
-gv-commitments = { path = "../../crates/commitments" }
 gv-sig = { path = "../sig" }
