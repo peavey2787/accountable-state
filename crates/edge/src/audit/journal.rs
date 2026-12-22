@@ -194,7 +194,7 @@ impl FileTrustStore {
             fresh.sync()?;
         }
         failpoint::hit("compact.before_rename")?;
-        fs::rename(&tmp, &self.wal_path)?;
+        super::fsync::rename(&tmp, &self.wal_path)?;
         sync_parent_dir(&self.wal_path)?;
         let (wal, _) = RecordFile::open(&self.wal_path)?;
         self.wal = wal;

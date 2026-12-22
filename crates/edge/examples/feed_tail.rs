@@ -71,6 +71,7 @@ fn main() -> ExitCode {
                         status.name()
                     )
                 }
+                other => println!("{} {other:?}", e.id),
             }
         }
         if !follow {

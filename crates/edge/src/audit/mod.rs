@@ -9,6 +9,7 @@ pub mod fsync;
 pub mod journal;
 pub mod ledger;
 pub mod log;
+pub mod powerloss;
 pub mod store;
 pub mod trust;
 

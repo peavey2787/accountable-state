@@ -1,5 +1,6 @@
-//! What this participant has ever released: the tick up to which it signed input batches, and the
-//! batches themselves (the most recent ones). A batch is recorded durably before it
+//! What this participant has ever released: the tick up to which it signed input batches, the
+//! batches themselves (the most recent ones), and the last epoch it promised to sign only from a
+//! close (a close vote; see `gv_edge`'s pipeline `close` module). A batch is recorded durably before it
 //! leaves, so a restarted process resumes after it: re-signing a tick it already signed, with
 //! different inputs, would be equivocation by an honest player. The recorded batches are sent again
 //! on restart (the same bytes, never a new signature), so an epoch still certifies when every
@@ -9,11 +10,12 @@ use crate::io::OpenError;
 use gv_codec::SignedEventBatch;
 use gv_core::ParticipantId;
 use gv_edge::audit::fsync::replace_file;
-use gv_edge::live::PipeMsg;
+use gv_edge::live::{PipeMsg, Signed};
 use std::io;
 use std::path::PathBuf;
 
 const SUFFIX: &str = ".signed-through";
+const PROMISE_SUFFIX: &str = ".close-promise";
 const MARK: usize = 8;
 const LENGTH: usize = 4;
 /// How many released batches are kept: enough to replay several epochs when a match is resumed
@@ -24,6 +26,9 @@ pub(crate) struct Watermark {
     path: PathBuf,
     through: u64,
     batches: Vec<SignedEventBatch>,
+    promise_path: PathBuf,
+    /// Epoch start and close attempt of the last promise.
+    promised: Option<(u64, u8)>,
 }
 
 fn end_of(b: &SignedEventBatch) -> u64 {
@@ -55,6 +60,14 @@ fn decode(bytes: &[u8]) -> Option<(u64, Vec<SignedEventBatch>)> {
     Some((through, batches))
 }
 
+fn decode_promise(bytes: &[u8]) -> Option<(u64, u8)> {
+    let (epoch, attempt) = bytes.split_at_checked(MARK)?;
+    let [attempt] = attempt else {
+        return None;
+    };
+    Some((u64::from_le_bytes(epoch.try_into().ok()?), *attempt))
+}
+
 impl Watermark {
     /// A missing file means nothing was ever released; a corrupt one is an error (guessing low
     /// could re-sign a released tick).
@@ -69,11 +82,27 @@ impl Watermark {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (0, Vec::new()),
             Err(e) => return Err(fail(e.to_string())),
         };
+        let promise_path = storage.file(PROMISE_SUFFIX);
+        let promised = match std::fs::read(&promise_path) {
+            Ok(b) => Some(decode_promise(&b).ok_or_else(|| OpenError::Storage {
+                file: promise_path.display().to_string(),
+                error: "corrupt close promise".into(),
+            })?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(fail(e.to_string())),
+        };
         Ok(Self {
             path,
             through,
             batches,
+            promise_path,
+            promised,
         })
+    }
+
+    /// The last epoch (and close attempt) this participant promised to sign only from a close.
+    pub(crate) fn promised(&self) -> Option<(u64, u8)> {
+        self.promised
     }
 
     pub(crate) fn through(&self) -> u64 {
@@ -85,13 +114,33 @@ impl Watermark {
         &self.batches
     }
 
-    /// Record, durably, that `msg` is about to be released. Only my own batches count. An error
-    /// means the batch must not leave: it could not be remembered.
+    /// Record, durably, that `msg` is about to be released: my own batches and my close
+    /// promises count. An error means the message must not leave: it could not be remembered.
     pub(crate) fn before_release(&mut self, msg: &PipeMsg, me: &ParticipantId) -> io::Result<()> {
-        let PipeMsg::Batch(b) = msg else {
+        match msg {
+            PipeMsg::Batch(b) if b.record.participant == *me => self.release_batch(b),
+            PipeMsg::CloseProposal {
+                epoch_start,
+                attempt,
+            } => self.release_promise((*epoch_start, *attempt)),
+            PipeMsg::CloseAck(a) if matches!(a.signed, Signed::Nothing) => {
+                self.release_promise((a.epoch_start, a.attempt))
+            }
+            _ => Ok(()),
+        }
+    }
+    fn release_promise(&mut self, promise: (u64, u8)) -> io::Result<()> {
+        if self.promised >= Some(promise) {
             return Ok(());
-        };
-        if b.record.participant != *me || self.batches.iter().any(|x| x.record == b.record) {
+        }
+        let mut bytes = promise.0.to_le_bytes().to_vec();
+        bytes.push(promise.1);
+        replace_file(&self.promise_path, &bytes)?;
+        self.promised = Some(promise);
+        Ok(())
+    }
+    fn release_batch(&mut self, b: &SignedEventBatch) -> io::Result<()> {
+        if self.batches.iter().any(|x| x.record == b.record) {
             return Ok(());
         }
         let mut batches = self.batches.clone();
@@ -155,6 +204,60 @@ mod tests {
 
         assert_eq!(Watermark::open(&storage).unwrap().through(), 40);
         std::fs::write(storage.file(SUFFIX), b"xx").unwrap();
+        assert!(Watermark::open(&storage).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_close_promise_is_remembered_across_opens_but_a_signed_set_is_no_promise() {
+        let dir = std::env::temp_dir().join(format!("gv-wm-promise-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = DurableStorage::at(dir.join("node"));
+        let me = SigningKey::from_seed([1; 32]);
+        let ack = |epoch_start, attempt, signed| {
+            PipeMsg::CloseAck(gv_edge::live::CloseAck {
+                epoch_start,
+                attempt,
+                signed,
+            })
+        };
+        let PipeMsg::Batch(mine) = batch(&me, 60) else {
+            unreachable!()
+        };
+        let set = gv_edge::live::Close {
+            epoch_start: 60,
+            tick_count: 20,
+            attempt: 0,
+            batches: vec![mine],
+        };
+
+        let mut w = Watermark::open(&storage).unwrap();
+        assert_eq!(w.promised(), None);
+        w.before_release(&ack(60, 1, Signed::Collected(set)), &me.id())
+            .unwrap();
+        assert_eq!(
+            w.promised(),
+            None,
+            "reporting a signed set promises nothing"
+        );
+        w.before_release(&ack(40, 1, Signed::Nothing), &me.id())
+            .unwrap();
+        let proposal = |epoch_start, attempt| PipeMsg::CloseProposal {
+            epoch_start,
+            attempt,
+        };
+        w.before_release(&proposal(40, 0), &me.id()).unwrap();
+        w.before_release(&proposal(20, 3), &me.id()).unwrap();
+        assert_eq!(
+            w.promised(),
+            Some((40, 1)),
+            "an older promise does not replace it"
+        );
+        w.before_release(&proposal(40, 2), &me.id()).unwrap();
+        assert_eq!(w.promised(), Some((40, 2)));
+
+        assert_eq!(Watermark::open(&storage).unwrap().promised(), Some((40, 2)));
+        std::fs::write(storage.file(PROMISE_SUFFIX), b"xx").unwrap();
         assert!(Watermark::open(&storage).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

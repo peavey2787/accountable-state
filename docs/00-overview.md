@@ -1,6 +1,6 @@
 # 00 — Product overview and scope
 
-**Status:** Architecture specification v0.1.0. What is implemented, model-checked, tested and still open is in [41](41-FORMAL-MODEL.md) and [42](42-REMAINING-GAPS.md).
+**Status:** Architecture specification for release 1.0.0 (API stability: [47](47-API-STABILITY.md)). What is implemented, model-checked, tested and still open is in [41](41-FORMAL-MODEL.md) and [42](42-REMAINING-GAPS.md).
 
 ## Purpose
 

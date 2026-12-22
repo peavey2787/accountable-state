@@ -4,7 +4,7 @@
 //! evidence before anyone is accused.
 use super::config::{PipeEvent, Violation, ViolationKind};
 use super::Pipeline;
-use crate::live::msg::{Outgoing, PipeMsg};
+use crate::live::msg::{Close, Outgoing, PipeMsg, Signed};
 use crate::{
     verify_checkpoint_evidence_with, Checkpoint, CheckpointEvidence, EvidenceVerdict,
     InputViolation, SignedCheckpoint, StateMachine,
@@ -41,6 +41,29 @@ pub(super) struct Certify {
     liars: Vec<ParticipantId>,
     /// Signers whose differing claim has already been examined.
     judged: Vec<ParticipantId>,
+    /// The close this epoch's batch set came from, if any.
+    close: Option<Close>,
+}
+impl Certify {
+    pub(super) fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+    /// The batch set this node signed the epoch's checkpoint over, and where it came from.
+    pub(super) fn signed_set(&self) -> Signed {
+        let set = |attempt| Close {
+            epoch_start: self.start,
+            tick_count: u32::try_from(self.end - self.start).unwrap_or(0),
+            attempt,
+            batches: self.inputs.iter().flatten().cloned().collect(),
+        };
+        match &self.close {
+            Some(c) => Signed::Closed(set(c.attempt)),
+            None => Signed::Collected(set(0)),
+        }
+    }
+    pub(super) fn set_close(&mut self, close: Close) {
+        self.close = Some(close);
+    }
 }
 
 impl<R: StateMachine + Clone> Pipeline<R> {
@@ -89,6 +112,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             sent_at: now,
             liars: Vec::new(),
             judged: Vec::new(),
+            close: None,
         });
         self.judge_own_claim(&mut cert);
         self.stage = Stage::Certify(cert);
@@ -146,8 +170,8 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     }
 
     /// Consensus messages are sent once over a network that may lose them: while the epoch
-    /// waits for signatures, send my batch and checkpoint for it again. They are the same signed
-    /// messages, so a peer that already has them ignores the copies.
+    /// waits for signatures, send my batch, the close it came from and my checkpoint again. They
+    /// are the same messages, so a peer that already has them ignores the copies.
     pub(super) fn resend_unsettled(&mut self, now: u64) {
         let mine = self.session.roster.index_of(&self.me);
         let Stage::Certify(c) = &mut self.stage else {
@@ -161,8 +185,10 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         let batch = mine
             .filter(|_| !c.sealed)
             .and_then(|slot| c.inputs.get(slot).cloned().flatten());
+        let close = c.close.clone().map(PipeMsg::Close);
         let checkpoint = PipeMsg::Checkpoint(c.sent.clone());
-        for msg in batch.map(PipeMsg::Batch).into_iter().chain([checkpoint]) {
+        let msgs = batch.map(PipeMsg::Batch).into_iter().chain(close);
+        for msg in msgs.chain([checkpoint]) {
             self.enqueue(Outgoing::all(msg));
         }
     }

@@ -20,6 +20,7 @@ use std::io;
 type PendKey = (Priority, MatchId, u64, JobId);
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SubmitError {
     TooLarge,
     UnknownDependency(JobId),
@@ -45,6 +46,7 @@ impl fmt::Display for SubmitError {
 impl std::error::Error for SubmitError {}
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OpenError {
     /// A record passed its checksum but is not a valid queue record (wrong version or bug).
     Malformed {

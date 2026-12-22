@@ -4,24 +4,44 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+use super::{failpoint, powerloss};
+
 /// Replace `path` with `data` atomically and durably: a crash leaves the old or the new file.
 pub fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".pending");
     let tmp = std::path::PathBuf::from(tmp);
+    powerloss::touch(path);
+    powerloss::touch(&tmp);
     {
         let mut f = File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, path)?;
+    powerloss::synced(&tmp);
+    failpoint::hit("replace.before_rename")?;
+    rename(&tmp, path)?;
+    failpoint::hit("replace.before_dir_sync")?;
     sync_parent_dir(path)
+}
+
+/// Rename `from` to `to`. Durable only after [`sync_parent_dir`].
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    powerloss::touch(to);
+    std::fs::rename(from, to)?;
+    powerloss::renamed(from, to);
+    Ok(())
 }
 
 /// Flush the directory that contains `path` (the current directory for a bare file name).
 pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    open_dir(dir.unwrap_or(Path::new(".")))?.sync_all()
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    open_dir(dir)?.sync_all()?;
+    powerloss::dir_synced(dir);
+    Ok(())
 }
 
 /// Everywhere else (Unix, and targets without a filesystem such as browser WASM, where this

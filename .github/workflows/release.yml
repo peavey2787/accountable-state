@@ -1,0 +1,72 @@
+name: Release
+# A version tag builds the release packages on every supported platform, proves they are
+# reproducible, and publishes them with an SBOM, checksums and signed SLSA build provenance.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: cargo install wasm-pack --locked
+      - name: The tag names the workspace version
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | node -e "process.stdin.on('data',d=>console.log(JSON.parse(d).packages[0].version))")
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+      - name: Two independent builds are byte-identical
+        run: node scripts/repro-check.mjs
+      - name: Build the packages
+        run: node scripts/package-release.mjs --out dist
+      - name: Provenance, SBOM, checksums and artifact scan
+        shell: bash
+        run: node scripts/release-manifest.mjs --out dist/evidence-${{ matrix.os }} dist/*.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: collected
+      - name: Gather the release files
+        run: |
+          mkdir -p release
+          # The wasm package does not depend on the build platform; the Linux x86-64 build is
+          # published (each platform proved its own builds reproducible).
+          cp collected/dist-ubuntu-latest/*-wasm-web.tar release/
+          cp collected/dist-*/*-capi-*.tar release/
+          cp collected/dist-ubuntu-latest/evidence-ubuntu-latest/sbom.cdx.json release/
+          for d in collected/dist-*/evidence-*; do cp "$d/provenance.json" "release/provenance-${d##*/evidence-}.json"; done
+          git archive --format=tar.gz --prefix="accountable-state-${GITHUB_REF_NAME#v}/" -o "release/accountable-state-${GITHUB_REF_NAME#v}-src.tar.gz" HEAD
+          (cd release && sha256sum * > SHA256SUMS)
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release/*
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file docs/45-RELEASE-AND-OPERATIONS.md

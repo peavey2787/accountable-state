@@ -30,6 +30,7 @@ pub struct StreamFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamError {
     Malformed,
     TooLarge,

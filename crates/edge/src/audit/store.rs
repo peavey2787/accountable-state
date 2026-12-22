@@ -52,6 +52,7 @@ impl RecordFile {
     /// Open (creating if needed) and return every intact record. Anything after
     /// the first invalid record is truncated.
     pub fn open(path: &Path) -> io::Result<(Self, Vec<Vec<u8>>)> {
+        super::powerloss::touch(path);
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -112,7 +113,7 @@ impl RecordFile {
             return Err(e);
         }
         if torn {
-            self.file.sync_data()?;
+            self.sync()?;
             return Ok(()); // size not advanced: the caller must abort or call `rollback`
         }
         self.size += buf.len() as u64;
@@ -124,7 +125,9 @@ impl RecordFile {
         let _ = io::Seek::seek(&mut self.file, io::SeekFrom::Start(self.size));
     }
     pub fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+        self.file.sync_data()?;
+        super::powerloss::synced(&self.path);
+        Ok(())
     }
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
         if payload.len() > MAX_RECORD || self.size + payload.len() as u64 + 12 > MAX_FILE {
@@ -138,7 +141,7 @@ impl RecordFile {
         rec.extend_from_slice(&tag(payload));
         rec.extend_from_slice(payload);
         self.file.write_all(&rec)?;
-        self.file.sync_data()?;
+        self.sync()?;
         self.size += rec.len() as u64;
         Ok(())
     }

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Runs the TLC model checker over spec/Accountability.tla.
+# Runs the TLC model checker over spec/Accountability.tla, spec/HeadRegister.tla and spec/CloseVote.tla.
 #   ./scripts/model-check.sh              positive configs (all invariants/properties must hold)
 #   ./scripts/model-check.sh --negative   negative configs (TLC MUST find a violation)
 # Needs Java 11+. If `java` is missing, a JRE (PyPI jdk4py wheel, Temurin) and tla2tools.jar
-# v1.7.4 (GitHub release) are downloaded once into .tla-tools/ (git/zip-excluded).
+# v1.7.4 (GitHub release) are downloaded once into .tla-tools/ (git/zip-excluded), or into
+# $TLA_TOOLS when set.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-TOOLS="$PWD/.tla-tools"; mkdir -p "$TOOLS"
+TOOLS="${TLA_TOOLS:-$PWD/.tla-tools}"; mkdir -p "$TOOLS"
 JAR="$TOOLS/tla2tools.jar"
 if [ ! -s "$JAR" ]; then
   python3 - "$JAR" <<'PY'
@@ -28,10 +29,10 @@ PY
     chmod +x "$JAVA"
   fi
 fi
-run() { # cfg (head_* configs check HeadRegister.tla, the rest Accountability.tla)
+run() { # cfg (head_* configs check HeadRegister.tla, close_* CloseVote.tla, the rest Accountability.tla)
   local out="$TOOLS/$1.out" mod=Accountability.tla
-  case "$1" in head_*) mod=HeadRegister.tla ;; esac
-  ( cd spec && nice -n 19 timeout "${TLC_TIMEOUT:-600}" "$JAVA" -Xmx3g -XX:+UseSerialGC -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-2}" -metadir "$TOOLS/states-$1" -config "$1.cfg" "$mod" ) > "$out" 2>&1 || true
+  case "$1" in head_*) mod=HeadRegister.tla ;; close_*) mod=CloseVote.tla ;; esac
+  ( cd spec && nice -n 19 timeout "${TLC_TIMEOUT:-3600}" "$JAVA" -Xmx3g -XX:+UseSerialGC -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-2}" -metadir "$TOOLS/states-$1" -config "$1.cfg" "$mod" ) > "$out" 2>&1 || true
   echo "== $1: $(grep -E 'Model checking completed|Error:|Invariant .* is violated|Temporal properties were violated|Timeout|exceeded' "$out" | head -2 | tr '\n' ' ')"
   grep -E "states generated|distinct states found" "$out" | tail -1
 }
@@ -45,10 +46,13 @@ if [ "${1:-}" = --negative ]; then
     run "$c"
     grep -q "Invariant NoSelfEquivocation is violated" "$TOOLS/$c.out"       || { echo "FAIL: $c was expected to violate NoSelfEquivocation" >&2; exit 1; }
   done
+  run close_neg_minority
+  grep -q "Invariant NoConflictingCertificates is violated" "$TOOLS/close_neg_minority.out" \
+    || { echo "FAIL: close_neg_minority was expected to violate NoConflictingCertificates" >&2; exit 1; }
   echo "negative models fail as expected (the safeguards are necessary in the model)"
   exit 0
 fi
-for c in ${MODEL_CONFIGS:-n2 n3 n2_live head_register}; do
+for c in ${MODEL_CONFIGS:-n2 n3 n2_live head_register close_n3 close_n4}; do
   run "$c"
   grep -q "Model checking completed. No error has been found" "$TOOLS/$c.out" \
     || { echo "FAIL: $c" >&2; tail -n 30 "$TOOLS/$c.out" >&2; exit 1; }

@@ -5,9 +5,10 @@
 //! answers with the same end. If several propose at once, the shortest end wins and the others
 //! also sign the (identical-prefix) shorter batch. Nobody signs a longer end after a shorter one,
 //! so an end that every submitter signed is never undercut by a later proposal.
-use super::config::{OwnInputs, PipeEvent, Suspicion, SuspicionKind, Violation, ViolationKind};
+use super::close::CloseRound;
+use super::config::{OwnInputs, PipeEvent, Violation, ViolationKind};
 use super::{Pipeline, Stage};
-use crate::live::msg::{Close, Outgoing, PipeMsg};
+use crate::live::msg::{Outgoing, PipeMsg};
 use crate::StateMachine;
 use gv_codec::{EventBatch, EventBody, HeldChange, SignedEventBatch};
 use gv_core::{Digest, MatchId, ParticipantId};
@@ -23,8 +24,10 @@ pub(super) struct Collect {
     future: Vec<SignedEventBatch>,
     owed: Option<u64>,
     /// Tick at which the current epoch first held a batch; drives the close timeout.
-    first_seen: Option<u64>,
-    reported_silent: Vec<ParticipantId>,
+    pub(super) first_seen: Option<u64>,
+    pub(super) reported_silent: Vec<ParticipantId>,
+    /// Closing the current epoch without its silent participants (see `close`).
+    pub(super) close: CloseRound,
 }
 impl Collect {
     pub(super) fn new(slots: usize) -> Self {
@@ -34,6 +37,7 @@ impl Collect {
             owed: None,
             first_seen: None,
             reported_silent: Vec::new(),
+            close: CloseRound::default(),
         }
     }
     /// A longer batch for the epoch that just closed can arrive while it certifies; once the
@@ -49,16 +53,19 @@ impl Collect {
         self.first_seen = None;
         self.reported_silent.clear();
     }
+    pub(super) fn slot_is_empty(&self, slot: usize) -> bool {
+        self.batches[slot].is_empty()
+    }
     fn is_empty(&self) -> bool {
         self.batches.iter().all(Vec::is_empty)
     }
-    fn has_end(&self, slot: usize, end: u64) -> bool {
+    pub(super) fn has_end(&self, slot: usize, end: u64) -> bool {
         self.batches[slot].iter().any(|b| end_of(b) == end)
     }
-    fn get(&self, slot: usize, end: u64) -> Option<&SignedEventBatch> {
+    pub(super) fn get(&self, slot: usize, end: u64) -> Option<&SignedEventBatch> {
         self.batches[slot].iter().find(|b| end_of(b) == end)
     }
-    fn get_by_participant(
+    pub(super) fn get_by_participant(
         &self,
         roster: &gv_core::Roster,
         b: &SignedEventBatch,
@@ -70,7 +77,11 @@ impl Collect {
         self.batches[slot].iter().map(end_of).min()
     }
     /// The shortest end every slot in `slots` has signed.
-    fn common_end(&self, slots: &[usize]) -> Option<u64> {
+    /// Ends of the windows `slot`'s author has signed for this epoch.
+    pub(super) fn ends(&self, slot: usize) -> impl Iterator<Item = u64> + '_ {
+        self.batches[slot].iter().map(end_of)
+    }
+    pub(super) fn common_end(&self, slots: &[usize]) -> Option<u64> {
         let first = *slots.first()?;
         self.batches[first]
             .iter()
@@ -159,7 +170,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             .find(&self.me)
             .is_some_and(|p| p.role.submits())
     }
-    fn submitter_slots(&self) -> Vec<usize> {
+    pub(super) fn submitter_slots(&self) -> Vec<usize> {
         self.session.roster.submitters()
     }
     fn sign_batch(&mut self, end: u64, own: OwnInputs<'_>) -> Option<SignedEventBatch> {
@@ -205,6 +216,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
                 self.replica.next_batch_head(self.me) == Some(b.record.previous_batch_hash);
             if b.verify().is_ok() && b.record.participant == self.me && extends {
                 self.collect.batches[slot].push(b.clone());
+                self.collect.first_seen.get_or_insert(self.clock);
                 self.enqueue(Outgoing::all(PipeMsg::Batch(b)));
             }
         }
@@ -366,7 +378,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     // ---- completing an epoch -------------------------------------------------
 
     pub(super) fn try_complete(&mut self, now: u64) {
-        if !matches!(self.stage, Stage::Collect) {
+        if !matches!(self.stage, Stage::Collect) || self.promised_close() {
             return;
         }
         let slots = self.submitter_slots();
@@ -393,139 +405,6 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             self.accept_batch(b, now, own);
         }
         self.collect.drop_stale(ws);
-    }
-
-    // ---- close: a subset epoch when someone stays silent ----------------------
-
-    fn close_attempt(&self, now: u64) -> Option<u8> {
-        let after = self.cfg.close_after_ticks.filter(|a| *a > 0)?;
-        let waited = now.checked_sub(self.collect.first_seen?)?;
-        let steps = waited / after;
-        u8::try_from(steps.checked_sub(1)?).ok()
-    }
-    /// The signer whose turn it is to decide the epoch's batch set.
-    fn coordinator(&self, attempt: u8) -> Option<ParticipantId> {
-        let roster = &self.session.roster;
-        let signers: Vec<usize> = self
-            .session
-            .ordering
-            .order(roster, self.ws())
-            .into_iter()
-            .filter(|s| roster.get(*s).is_some_and(|p| p.role.signs()))
-            .collect();
-        let slot = signers.get(usize::from(attempt) % signers.len().max(1))?;
-        roster.get(*slot).map(|p| p.id)
-    }
-    fn report_silent(&mut self) {
-        let ws = self.ws();
-        let silent: Vec<ParticipantId> = self
-            .submitter_slots()
-            .into_iter()
-            .filter(|s| self.collect.batches[*s].is_empty())
-            .filter_map(|s| self.session.roster.get(s).map(|p| p.id))
-            .filter(|id| *id != self.me && !self.collect.reported_silent.contains(id))
-            .collect();
-        for id in silent {
-            self.collect.reported_silent.push(id);
-            self.events.push_back(PipeEvent::Suspicion(Suspicion {
-                kind: SuspicionKind::Unresponsive,
-                subject: id,
-                tick: ws,
-            }));
-        }
-    }
-    pub(super) fn maybe_close(&mut self, now: u64) {
-        if !matches!(self.stage, Stage::Collect) {
-            return;
-        }
-        let Some(attempt) = self.close_attempt(now) else {
-            return;
-        };
-        self.report_silent();
-        if self.coordinator(attempt) != Some(self.me) {
-            return;
-        }
-        let present: Vec<usize> = self
-            .submitter_slots()
-            .into_iter()
-            .filter(|s| !self.collect.batches[*s].is_empty())
-            .collect();
-        let Some(end) = self
-            .collect
-            .common_end(&present)
-            .filter(|end| *end > self.ws())
-        else {
-            return;
-        };
-        let batches: Vec<SignedEventBatch> = present
-            .iter()
-            .filter_map(|s| self.collect.get(*s, end).cloned())
-            .collect();
-        let close = Close {
-            epoch_start: self.ws(),
-            tick_count: u32::try_from(end - self.ws()).unwrap_or(0),
-            attempt,
-            batches,
-        };
-        self.enqueue(Outgoing::all(PipeMsg::Close(close.clone())));
-        self.adopt_close(&close, now);
-    }
-    pub(super) fn on_close(&mut self, from: ParticipantId, close: Close, now: u64) {
-        let legitimate = matches!(self.stage, Stage::Collect)
-            && close.epoch_start == self.ws()
-            && self.coordinator(close.attempt) == Some(from)
-            && self.close_attempt(now).is_some_and(|a| close.attempt <= a);
-        if !legitimate {
-            self.fault("close rejected");
-            return;
-        }
-        self.adopt_close(&close, now);
-    }
-    /// Admit exactly the coordinator's batch set. Every batch is its author's own signed
-    /// statement, so a coordinator can only choose which submitters are present.
-    fn adopt_close(&mut self, close: &Close, now: u64) {
-        let slots = self.submitter_slots();
-        let mut inputs: Vec<Option<SignedEventBatch>> = vec![None; self.session.roster.len()];
-        for b in &close.batches {
-            let slot = self.session.roster.index_of(&b.record.participant);
-            let fits = b.verify().is_ok()
-                && b.record.match_id == self.session.match_id
-                && b.record.start_tick == close.epoch_start
-                && b.record.tick_count == close.tick_count
-                && self.replica.next_batch_head(b.record.participant)
-                    == Some(b.record.previous_batch_hash);
-            match slot.filter(|s| fits && slots.contains(s) && inputs[*s].is_none()) {
-                Some(s) => inputs[s] = Some(b.clone()),
-                None => {
-                    self.fault("close carries an unusable batch");
-                    return;
-                }
-            }
-        }
-        if inputs.iter().all(Option::is_none) {
-            self.fault("empty close");
-            return;
-        }
-        for b in close
-            .batches
-            .iter()
-            .filter(|b| b.record.participant != self.me)
-        {
-            self.auditor.observe_batch(b);
-            if self
-                .collect
-                .get_by_participant(&self.session.roster, b)
-                .is_none()
-            {
-                self.events.push_back(PipeEvent::RemoteInputs {
-                    participant: b.record.participant,
-                    from_tick: close.epoch_start,
-                    inputs: held_inputs(b),
-                });
-            }
-        }
-        self.collect.reset_epoch();
-        self.begin_epoch(inputs, false, now);
     }
 }
 

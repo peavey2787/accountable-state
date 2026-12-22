@@ -1,0 +1,33 @@
+name: Crash and power-cut soak
+# Long run of the real-process soak (docs/45-RELEASE-AND-OPERATIONS.md): three player processes
+# and four witnesses over an impaired TCP relay, crashed and power-cut at random persistence
+# points, cycle after cycle. Each matrix entry uses its own seed so different choices are covered.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: Crash cycles per run
+        default: '200'
+permissions:
+  contents: read
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        seed: [11, 23, 37]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    env:
+      GV_SOAK_CYCLES: ${{ inputs.cycles || '200' }}
+      GV_SOAK_SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Soak
+        run: >-
+          cargo test -p accountable-state --test tcp_processes --locked --
+          players_survive_repeated_crashes_and_power_cuts_at_random_points --exact --nocapture

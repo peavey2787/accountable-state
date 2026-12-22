@@ -15,13 +15,11 @@ fn trio() -> Net {
 }
 
 fn reconnect(n: &mut Net, i: usize) {
-    let now = n.now;
     let ids: Vec<_> = n.cast.keys.iter().map(gv_sig::SigningKey::id).collect();
     for j in (0..ids.len()).filter(|j| *j != i) {
         n.peers[i].pipe.peer_up(ids[j]);
         n.peers[j].pipe.peer_up(ids[i]);
     }
-    let _ = now;
 }
 
 fn peer_events(n: &Net, i: usize) -> Vec<PeerEvent> {
@@ -54,6 +52,33 @@ fn an_absent_peer_resumes_and_catches_up_from_certified_epochs() {
     assert!(peer_events(&n, 2)
         .iter()
         .any(|e| matches!(e, PeerEvent::CaughtUp { .. })));
+    assert!(n.violations(0).is_empty() && n.violations(2).is_empty());
+}
+
+#[test]
+fn a_lost_challenge_or_proof_is_asked_again_and_the_peer_still_catches_up() {
+    // Every challenge and proof sent while reconnecting is lost. Without a repeat the returning
+    // peer is never proven, so nobody serves it epochs and it never catches up.
+    let mut n = trio();
+    n.offline[2] = true;
+    n.run(300);
+    let ahead = n.peers[0].pipe.verified_tick();
+    n.offline[2] = false;
+    let until = n.now + 10;
+    n.drop = Box::new(move |_, now, o| {
+        now < until
+            && matches!(
+                o.msg,
+                PipeMsg::Resume(ResumeMsg::Challenge { .. } | ResumeMsg::Proof(_))
+            )
+    });
+    reconnect(&mut n, 2);
+    n.run(200);
+    assert!(
+        n.peers[2].pipe.verified_tick() >= ahead,
+        "peer 2 reached {} of {ahead}",
+        n.peers[2].pipe.verified_tick()
+    );
     assert!(n.violations(0).is_empty() && n.violations(2).is_empty());
 }
 

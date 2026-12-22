@@ -50,6 +50,7 @@ pub enum Output {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OpenError {
     /// The signing key is not a roster member that signs checkpoints, or the pipeline
     /// configuration is outside the protocol limits.
@@ -63,6 +64,7 @@ pub enum OpenError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubmitError {
     /// The state machine classifies this action as needing external ordering or consensus.
     RequiresExternalOrdering,
@@ -71,6 +73,7 @@ pub enum SubmitError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReceiveError {
     Malformed,
     NotAllowedFromWitness,

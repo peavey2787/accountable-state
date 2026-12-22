@@ -31,6 +31,7 @@ pub const MAX_AUDIT_BYTES: usize = 64 * 1024 * 1024;
 const VK_LEN: usize = 1952;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExportError {
     Malformed,
     TooLarge,
@@ -45,6 +46,7 @@ pub enum ExportError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum PackageKind {
     MatchArchive = 1,
     FraudWitness = 2,
@@ -52,6 +54,7 @@ pub enum PackageKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum FraudKind {
     /// A signed checkpoint with a false state (`FraudBundle`, includes certified predecessors).
     FalseCheckpoint = 1,
@@ -704,6 +707,7 @@ fn verify_audit(
 
 /// Event delivered to feed subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExportEvent {
     /// New verified evidence; `commitment` identifies the exportable package.
     Evidence {

@@ -67,6 +67,7 @@ impl PipelineConfig {
 
 /// Independently verifiable misbehavior: `evidence` convinces any third party offline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ViolationKind {
     /// A signed checkpoint that replay proves false.
     FalseCheckpoint,
@@ -90,6 +91,7 @@ pub struct Violation {
 /// Something is wrong but no third party could verify it: it depends on timing or on what only
 /// the observer saw. Never a basis for a conclusive verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SuspicionKind {
     /// The window owner did not open a locked commitment in time.
     WithheldReveal,
@@ -107,6 +109,7 @@ pub struct Suspicion {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum PipeEvent {
     /// Authoritative (signed) inputs from a participant: roll the timeline back.
     RemoteInputs {
@@ -144,6 +147,7 @@ pub enum PipeEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerEvent {
     Down {
         peer: ParticipantId,
@@ -169,6 +173,7 @@ pub enum PeerEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SealError {
     /// The session configured no sealed-window policy.
     Disabled,

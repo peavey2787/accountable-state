@@ -31,6 +31,7 @@ const MAX_STORED_CHECKPOINTS: usize = 256;
 const LOG_KEEP: usize = 8192;
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum AuditEvent {
     /// Cryptographic proof of equivocation (exportable, offline-verifiable).
     ProvenEquivocation {

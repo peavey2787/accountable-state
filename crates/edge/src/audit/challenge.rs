@@ -20,6 +20,7 @@ const RS_LABEL: &str = "gv/audit/response/v1";
 
 /// Public verdict vocabulary shared by challenges, evidence and the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Status {
     Pending,
     Cleared,

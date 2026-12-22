@@ -1,6 +1,6 @@
 # Game Verification Protocol — normative specification index
 
-**Protocol target:** GVP/1 (design; production conformance not claimed). **Implementation:** foundation v0.1.0. This index is the entry point for implementers, validators and game integrators. The numbered documents are authoritative for their respective responsibilities; this index is not an alternative shorter protocol.
+**Protocol target:** GVP/1 (design; production conformance not claimed). **Implementation:** 1.0.0, API frozen under semver ([47](47-API-STABILITY.md)). This index is the entry point for implementers, validators and game integrators. The numbered documents are authoritative for their respective responsibilities; this index is not an alternative shorter protocol.
 
 ## Specification hierarchy
 

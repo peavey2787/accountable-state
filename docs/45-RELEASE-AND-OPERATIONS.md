@@ -9,9 +9,28 @@ Every release is built from a clean, committed tree with the committed `Cargo.lo
 | `sbom.cdx.json` | same | CycloneDX 1.5 component list from `cargo metadata --locked`, with licenses and registry checksums from `Cargo.lock` (replaces `cargo-cyclonedx`, which is not installed) |
 | `SHA256SUMS` | same | the `git archive` tarball, `Cargo.lock`, and every built artifact named on the command line |
 | scan result | same, and `node scripts/inspect-release.mjs` | no private key blocks and no local build paths inside artifacts; no key files, VCS data or build output in what git would publish |
-| reproducibility | `node scripts/repro-check.mjs` | two independent release builds of the C ABI library are byte-identical (paths remapped, `/Brepro` on Windows) |
+| reproducibility | `node scripts/repro-check.mjs` | two independent builds of every package (C ABI and WASM) are byte-identical (paths remapped, `/Brepro` on Windows, deterministic tars) |
+| attestation | `actions/attest-build-provenance` in `.github/workflows/release.yml` | a signed SLSA provenance statement, verifiable with `gh attestation verify <file> --repo <owner>/accountable-state`, binds every published file to the workflow run and commit that built it |
 
-`cargo audit` (RustSec) runs in both `run-all` scripts. The licence of this
+### Packages
+`node scripts/package-release.mjs --out DIR` builds, for the host platform:
+
+* `accountable-state-<version>-capi-<os>-<arch>.tar`: the `gv-capi` shared and static libraries,
+  `include/gv_proofs.h` and `LICENSE`;
+* `accountable-state-<version>-wasm-web.tar`: the `wasm-pack --target web` package.
+
+Tars are written by `scripts/lib-tar.mjs`: sorted entries, owner 0, fixed modes, and every mtime
+set to `SOURCE_DATE_EPOCH` or else the commit time, so the same commit gives the same bytes.
+
+### Release workflow
+Pushing a tag `v<version>` runs `.github/workflows/release.yml`. It refuses a tag that differs
+from the workspace version. On Linux x86-64 and arm64, Windows and macOS, it checks that the
+build reproduces, packages and writes the provenance and SBOM. One job then gathers every
+package, the SBOM, each platform's provenance, a `git archive` source tarball and `SHA256SUMS`,
+attests them and creates the GitHub release. Nothing is uploaded from a developer machine.
+
+`cargo audit` (RustSec) runs in both `run-all` scripts. Accepted advisories, each with its reason, are
+listed in `.cargo/audit.toml` (currently RUSTSEC-2026-0620, through `hydra-msg`). The licence of this
 workspace and of its Hydra signing dependency is GPL-2.0-or-later ([docs/44](44-LICENSING-AUDIT.md)).
 
 ## Compatibility
@@ -50,6 +69,14 @@ Keys never move between roles, and no key is ever shared between matches' trust 
 over TCP on any OS. Its relay can drop, duplicate, delay and reorder gameplay frames; one test runs
 at 5 % loss, 5 % duplication and 30 ms plus up to 60 ms jitter and requires every player to keep
 certifying with no accusation. Linux-only `tc netem` runs for the anti-cheat arena stay in that repository.
+
+`players_survive_repeated_crashes_and_power_cuts_at_random_points` (same file) repeats, under 2 %
+loss and duplication with 10 ms plus up to 20 ms jitter: pick a player, a persistence failpoint
+(journal write, torn write, sync, compaction, rename, directory sync), an occurrence and an action
+(`abort` or `powerloss`, which first discards everything not yet synced), restart it there, then
+restart it cleanly. After every cycle the group must catch up and play on with no accusation.
+`GV_SOAK_CYCLES` and `GV_SOAK_SEED` set its length and choices; the scheduled `soak` workflow
+runs it long.
 
 Real wide-area testing needs two separated networks (for example one machine on and one off a VPN)
 and is not run here.

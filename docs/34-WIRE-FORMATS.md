@@ -30,7 +30,7 @@ Challenge kinds: `MissingBatch`, `Ack`, `LogSegment`, `MerkleWitness`, `HiddenRe
 | Aggregate (`GVAG`), chunk (`GVKC`) | `gv/packed-aggregate-hash/v1` |
 | Checkpoint | signed claim binding match, ruleset, epoch start/length, previous checkpoint and state, input root, next state |
 | Blinded batch commitment | `gv/admission/blinded-batch/v1` (see [33](33-HYDRA-MLDSA-INTEGRATION.md)) |
-| Live pipe messages | gameplay and hide messages use tags below 7; 7 `Auth`, 8 `Challenge`, 9 `Response`, 10 `Evidence` |
+| Live pipe messages | gameplay and hide messages use tags below 7; 7 `Auth`, 8 `Challenge`, 9 `Response`, 10 `Evidence`; 15 resume; 16 `CloseProposal` (epoch start u64, attempt u8); 17 `CloseAck` (epoch start, attempt, then the set the sender already signed: 0 nothing, 1 collected, 2 closed with its attempt). Pinned by `crates/edge/tests/wire_compat.rs` |
 | Certified match archive | `GV-CERTIFIED-MATCH/V1\0` |
 
 Golden vectors: `tests/interoperability/`. Earlier prose specs (docs 06, 22, 24) describe the

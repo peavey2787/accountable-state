@@ -2,8 +2,9 @@
 //!
 //! A failpoint is a named place in the code (`hit("commit.after_sync")`). Armed through the
 //! `GV_FAILPOINT=name[:nth[:abort|error]]` environment variable (whole process) or [`arm`]
-//! (current thread, for tests), the `nth` hit (default 1) either aborts the process, like a
-//! kill -9 at that exact instruction, or returns an I/O error. Unarmed, a hit is a no-op.
+//! (current thread, for tests), the `nth` hit (default 1) aborts the process like a kill -9 at
+//! that exact instruction, returns an I/O error, or (`powerloss`) first loses everything that
+//! was not yet on stable storage and then aborts. Unarmed, a hit is a no-op.
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
@@ -15,6 +16,9 @@ pub enum Action {
     Abort,
     /// Return an I/O error to the caller (a disk-full / EIO style failure).
     Error,
+    /// A power cut: everything not yet on stable storage is lost
+    /// ([`super::powerloss`]), then the process aborts.
+    PowerLoss,
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +35,7 @@ fn parse(spec: &str) -> Option<Armed> {
     let action = match it.next() {
         None | Some("abort") => Action::Abort,
         Some("error") => Action::Error,
+        Some("powerloss") => Action::PowerLoss,
         Some(_) => return None,
     };
     Some(Armed { name, nth, action })
@@ -39,6 +44,11 @@ fn parse(spec: &str) -> Option<Armed> {
 fn env_armed() -> &'static Option<Armed> {
     static ENV: OnceLock<Option<Armed>> = OnceLock::new();
     ENV.get_or_init(|| std::env::var("GV_FAILPOINT").ok().and_then(|s| parse(&s)))
+}
+
+/// Whether the environment armed a power cut: durable writes must then be tracked from the start.
+pub fn powerloss_armed_by_env() -> bool {
+    matches!(env_armed(), Some(a) if a.action == Action::PowerLoss)
 }
 
 fn counts() -> &'static Mutex<HashMap<String, u64>> {
@@ -52,6 +62,9 @@ thread_local! {
 
 /// Arm one failpoint for the current thread (tests). Replaces any previous one.
 pub fn arm(name: &str, nth: u64, action: Action) {
+    if action == Action::PowerLoss {
+        super::powerloss::activate();
+    }
     LOCAL.with(|l| {
         *l.borrow_mut() = Some((
             Armed {
@@ -72,6 +85,10 @@ pub fn disarm() {
 pub fn fire(action: Action, name: &str) -> io::Result<()> {
     match action {
         Action::Abort => std::process::abort(),
+        Action::PowerLoss => {
+            super::powerloss::lose_unsynced();
+            std::process::abort()
+        }
         Action::Error => Err(io::Error::other(format!("failpoint {name}"))),
     }
 }
@@ -127,6 +144,10 @@ mod tests {
         assert!(parse("").is_none());
         assert!(parse("a:x").is_none());
         assert!(parse("a:1:explode").is_none());
+        assert_eq!(
+            parse("a:2:powerloss").map(|a| a.action),
+            Some(Action::PowerLoss)
+        );
     }
 
     #[test]

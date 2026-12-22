@@ -484,6 +484,53 @@ fn a_lost_batch_is_sent_again_before_the_close_could_leave_its_signer_out() {
     assert!(n.agree(&[0, 1, 2]));
 }
 
+#[test]
+fn a_close_adopts_the_set_a_peer_already_signed_when_its_author_then_dies() {
+    // Peer 2's batch for the epoch at 40 reaches only peer 0, then peer 2 dies. Peer 0 signs the
+    // full set; peer 1 never sees it and times out. A close without peer 2 would be a second set
+    // that peer 0 never signs, and with one signer gone neither set could reach two signatures.
+    let cast = Cast::with_policy(3, MATCH, Certification::Threshold { min: 2 });
+    let mut cfg = config();
+    cfg.close_after_ticks = Some(60);
+    let mut n = net_with(cast, vec![busy(1, 900), busy(2, 900), busy(3, 900)], cfg, 2);
+    n.drop = Box::new(|from, _, o| {
+        from == 2
+            && match &o.msg {
+                PipeMsg::Batch(b) => b.record.start_tick >= 40,
+                PipeMsg::Checkpoint(c) => c.claim.epoch_start >= 40,
+                _ => false,
+            }
+    });
+    let mine = |n: &Net| {
+        n.peers[2].sent.iter().find_map(|(_, o)| match &o.msg {
+            PipeMsg::Batch(b) if b.record.start_tick == 40 => Some(o.msg.clone()),
+            _ => None,
+        })
+    };
+    while mine(&n).is_none() {
+        n.run(1);
+    }
+    n.offline[2] = true;
+    n.inject(0, 2, mine(&n).expect("peer 2 signed its batch"));
+    n.run(600);
+    for i in 0..2 {
+        assert!(n.violations(i).is_empty(), "peer {i}");
+        assert!(
+            n.peers[i].pipe.verified_tick() >= 300,
+            "peer {i} stalled at {}",
+            n.peers[i].pipe.verified_tick()
+        );
+    }
+    // Both certified the same epochs (one may be an epoch ahead when the run stops).
+    let (a, b) = (n.finalized(0), n.finalized(1));
+    let common = a.len().min(b.len());
+    assert_eq!(a[..common], b[..common]);
+    assert!(
+        a.contains(&(40, 60, false)),
+        "the full set certified: {a:?}"
+    );
+}
+
 // ---- accountability (PeerReview-style) ------------------------------------
 
 fn statuses(n: &Net, i: usize) -> Vec<Status> {

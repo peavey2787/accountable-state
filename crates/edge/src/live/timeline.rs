@@ -36,6 +36,7 @@ pub struct TimelineStats {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AdvanceError {
     /// A submitter has not been heard from for more than `max_predict` ticks.
     Stalled,

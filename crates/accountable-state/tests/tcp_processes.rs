@@ -1,6 +1,8 @@
 //! Three player processes and four witnesses over real TCP: one player process is killed without
 //! warning and started again, and must rejoin through the witness quorum and a catch-up without
 //! anyone being accused. The test binary runs itself as the player (`AS_ROLE` selects the role).
+//! A soak test repeats crashes and power cuts at random persistence points
+//! (`GV_SOAK_CYCLES`, `GV_SOAK_SEED`).
 use accountable_state::identity::SigningKey;
 use accountable_state::session::{Certification, Ordering, Roster, Session};
 use accountable_state::{
@@ -418,8 +420,14 @@ struct Fleet {
 
 impl Fleet {
     fn start(&mut self, role: usize) {
+        self.start_armed(role, None);
+    }
+
+    /// Start a player with an optional `GV_FAILPOINT` (`name:nth:abort|powerloss`).
+    fn start_armed(&mut self, role: usize, failpoint: Option<&str>) {
         *self.status.lock().unwrap().get_mut(role).unwrap() = Status::default();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "player_process",
                 "--exact",
@@ -429,9 +437,12 @@ impl Fleet {
             .env("AS_ROLE", role.to_string())
             .env("AS_ADDR", &self.addr)
             .env("AS_DIR", &self.dir)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .env_remove("GV_FAILPOINT")
+            .stdout(Stdio::piped());
+        if let Some(spec) = failpoint {
+            command.env("GV_FAILPOINT", spec);
+        }
+        let mut child = command.spawn().unwrap();
         let out = child.stdout.take().unwrap();
         let status = Arc::clone(&self.status);
         std::thread::spawn(move || watch(out, &status));
@@ -440,8 +451,17 @@ impl Fleet {
 
     fn kill(&mut self, role: usize) {
         let mut child = self.children[role].take().unwrap();
-        child.kill().unwrap();
+        let _ = child.kill(); // it may already have died at its failpoint
         child.wait().unwrap();
+    }
+
+    fn exited(&mut self, role: usize) -> bool {
+        let child = self.children[role].as_mut().unwrap();
+        child.try_wait().unwrap().is_some()
+    }
+
+    fn certified(&self) -> Vec<u64> {
+        (0..PLAYERS).map(|r| self.status(r).certified).collect()
     }
 
     fn status(&self, role: usize) -> Status {
@@ -563,6 +583,99 @@ fn players_keep_certifying_over_a_lossy_jittery_duplicating_network_without_accu
     (0..PLAYERS).for_each(|r| fleet.start(r));
     fleet.wait_until("the group to certify through the impairment", |f| {
         (0..PLAYERS).all(|r| f.status(r).certified >= 300)
+    });
+    assert_nobody_was_accused(&fleet);
+    drop(fleet);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every place a player persists something: the journal commit and compaction, and the atomic
+/// file replacement behind the watermark, close promise, incarnation and evidence files.
+const PERSISTENCE_POINTS: [&str; 8] = [
+    "commit.before_write",
+    "commit.torn_write",
+    "commit.before_sync",
+    "commit.after_sync",
+    "compact.after_snapshot",
+    "compact.before_rename",
+    "replace.before_rename",
+    "replace.before_dir_sync",
+];
+
+fn env_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |v| v.parse().expect(name))
+}
+
+/// Crash and power-loss soak. Each cycle stops one random player at a random persistence point:
+/// a crash (`abort`, kill -9 at that instruction, the OS keeps written data) or a power cut
+/// (`powerloss`: everything not yet synced is lost). If the point is not reached in time, a
+/// plain kill -9 stops the player at a random moment. The player then restarts on the same
+/// storage, must catch up, and nobody may ever be accused (a re-signed tick after recovery would
+/// be equivocation). `GV_SOAK_CYCLES` (default 4) makes it long-running.
+#[test]
+fn players_survive_repeated_crashes_and_power_cuts_at_random_points() {
+    let cycles = env_number("GV_SOAK_CYCLES", 4);
+    let mut dice = Dice(env_number("GV_SOAK_SEED", 0x5eed_c0ffee) | 1);
+    let dir = scratch("soak");
+    let mut fleet = fleet(
+        &dir,
+        Impairment {
+            drop_percent: 2,
+            duplicate_percent: 2,
+            delay_ms: 10,
+            jitter_ms: 20,
+        },
+    );
+    (0..PLAYERS).for_each(|r| fleet.start(r));
+    fleet.wait_until("the group to play", |f| {
+        (0..PLAYERS).all(|r| f.status(r).certified >= 60)
+    });
+
+    for cycle in 0..cycles {
+        let victim = dice.roll(PLAYERS as u64) as usize;
+        let point = PERSISTENCE_POINTS[dice.roll(PERSISTENCE_POINTS.len() as u64) as usize];
+        let nth = 1 + dice.roll(20);
+        let action = ["abort", "powerloss"][dice.roll(2) as usize];
+        let spec = format!("{point}:{nth}:{action}");
+        println!(
+            "cycle {cycle}: player {victim} armed with {spec}, at {:?}",
+            fleet.certified()
+        );
+        assert_nobody_was_accused(&fleet);
+
+        fleet.kill(victim);
+        fleet.start_armed(victim, Some(&spec));
+        let deadline = Instant::now() + Duration::from_millis(2_000 + 500 * dice.roll(16));
+        while Instant::now() < deadline && !fleet.exited(victim) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let how = if fleet.exited(victim) {
+            "stopped at its failpoint"
+        } else {
+            "kill -9 before reaching it"
+        };
+        println!("cycle {cycle}: player {victim} {how}");
+        fleet.kill(victim);
+
+        let others: Vec<usize> = (0..PLAYERS).filter(|&r| r != victim).collect();
+        let ahead = others
+            .iter()
+            .map(|&r| fleet.status(r).certified)
+            .max()
+            .unwrap();
+        fleet.start(victim);
+        fleet.wait_until("the restarted player to catch up", |f| {
+            f.status(victim).caught_up && f.status(victim).certified >= ahead
+        });
+        fleet.wait_until("the group to play on after the restart", |f| {
+            (0..PLAYERS).all(|r| f.status(r).certified >= ahead + 60)
+        });
+        assert_nobody_was_accused(&fleet);
+    }
+
+    let live = fleet.status(0).certified;
+    fleet.wait_until("everyone to play on together", |f| {
+        (0..PLAYERS).all(|r| f.status(r).certified > live + 60)
     });
     assert_nobody_was_accused(&fleet);
     drop(fleet);

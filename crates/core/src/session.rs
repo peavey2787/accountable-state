@@ -194,13 +194,18 @@ impl Roster {
 
 /// How many signatures make an epoch certified. Fraud evidence never depends on this: it is
 /// verifiable by anyone, and it is not global consensus.
+///
+/// Any two certificates must share a signer: an honest signer signs one checkpoint per epoch, so
+/// two different certified histories would then need a provable equivocation. A threshold must
+/// therefore be a majority of the signers, unless every certificate needs the authorities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Certification {
     /// Every signer in the roster.
     Unanimous,
-    /// At least `min` signers.
+    /// At least `min` signers, more than half of them.
     Threshold { min: u16 },
-    /// Every authority plus at least `min` signers overall.
+    /// Every authority plus at least `min` signers overall (more than half of them when the
+    /// roster has no authority).
     Authority { min: u16 },
 }
 
@@ -241,13 +246,17 @@ impl Certification {
             }
         }
     }
-    /// A policy no honest set can satisfy would stall every epoch; reject it at session start.
+    /// A policy no honest set can satisfy would stall every epoch, and one two disjoint sets can
+    /// satisfy would certify two histories; reject both at session start.
     fn achievable(self, roster: &Roster) -> bool {
         let signers = roster.signers().len();
+        let majority = |min: u16| 2 * usize::from(min) > signers;
+        let reachable = |min: u16| min >= 1 && usize::from(min) <= signers;
         match self {
             Self::Unanimous => true,
-            Self::Threshold { min } | Self::Authority { min } => {
-                min >= 1 && usize::from(min) <= signers
+            Self::Threshold { min } => reachable(min) && majority(min),
+            Self::Authority { min } => {
+                reachable(min) && (majority(min) || !roster.authorities().is_empty())
             }
         }
     }
@@ -298,6 +307,7 @@ impl Ordering {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionError {
     Roster(RosterError),
     Policy,
@@ -504,6 +514,37 @@ mod tests {
             vec![],
         );
         assert_eq!(zero, Err(SessionError::Policy));
+        let minority = Session::new(
+            [0; 32],
+            Roster::players(&ids(4)).unwrap(),
+            Certification::Threshold { min: 2 },
+            Ordering::Roster,
+            vec![],
+        );
+        assert_eq!(
+            minority,
+            Err(SessionError::Policy),
+            "two halves could each certify"
+        );
+        let led = Roster::new(vec![
+            Participant {
+                id: [1; 32],
+                team: 0,
+                role: Role::Authority,
+            },
+            Participant::player([2; 32], 0),
+            Participant::player([3; 32], 1),
+            Participant::player([4; 32], 2),
+        ])
+        .unwrap();
+        let shared = Session::new(
+            [0; 32],
+            led,
+            Certification::Authority { min: 2 },
+            Ordering::Roster,
+            vec![],
+        );
+        assert!(shared.is_ok(), "every certificate includes the authority");
     }
 
     #[test]

@@ -10,7 +10,7 @@ import path from 'node:path';
 const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 29 }).trim();
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 const PRIVATE_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-const LOCAL_PATH = /(?:[A-Za-z]:\Users\|\/home\/|\/Users\/)[A-Za-z0-9._-]+/;
+const LOCAL_PATH = /(?:[A-Za-z]:[\\/]Users[\\/]|\/home\/|\/Users\/)[A-Za-z0-9._-]+/;
 
 const argv = process.argv.slice(2);
 const outFlag = argv.indexOf('--out');

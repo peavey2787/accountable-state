@@ -9,6 +9,7 @@
 //! others must not see yet (`sealed`).
 mod answers;
 mod certify;
+mod close;
 mod collect;
 mod config;
 mod resume;
@@ -62,6 +63,9 @@ pub struct Pipeline<R: StateMachine + Clone> {
     signed_floor: u64,
     /// Batches an earlier process of this identity signed, sent again as their epoch comes up.
     restorable: Vec<gv_codec::SignedEventBatch>,
+    /// Epoch (and close attempt) an earlier process of this identity promised to sign only from
+    /// a close of that attempt or later.
+    promise_floor: Option<(u64, u8)>,
 }
 
 impl<R: StateMachine + Clone> Pipeline<R> {
@@ -109,6 +113,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             resume: resume::ResumeState::new(0),
             signed_floor: 0,
             restorable: Vec::new(),
+            promise_floor: None,
         })
     }
     /// The durable per-storage open counter: a larger one supersedes an older process of the
@@ -194,6 +199,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         self.maybe_close(now);
         self.resend_unsettled(now);
         self.expire_grace(now);
+        self.repeat_challenges(now);
         if std::mem::take(&mut self.epoch_done) {
             self.auditor.on_epoch(now);
         }
@@ -235,7 +241,23 @@ impl<R: StateMachine + Clone> Pipeline<R> {
                 self.note_peer_ahead(from, c.claim.epoch_start, now);
                 self.on_checkpoint(c, now);
             }
-            PipeMsg::Close(c) => self.on_close(from, c, now),
+            // A peer closing a later epoch is ahead, even when it has no batch of its own to
+            // send there (a restarted process never signs the window its predecessor signed).
+            PipeMsg::Close(c) => {
+                self.note_peer_ahead(from, c.epoch_start, now);
+                self.on_close(from, c, now);
+            }
+            PipeMsg::CloseProposal {
+                epoch_start,
+                attempt,
+            } => {
+                self.note_peer_ahead(from, epoch_start, now);
+                self.on_close_proposal(from, epoch_start, attempt, now);
+            }
+            PipeMsg::CloseAck(c) => {
+                self.note_peer_ahead(from, c.epoch_start, now);
+                self.on_close_ack(from, c, now);
+            }
             PipeMsg::Seal(s) => self.on_seal(from, s, now),
             PipeMsg::Resume(r) => self.on_resume(from, r),
             sealed @ (PipeMsg::Commit(_) | PipeMsg::Lock { .. } | PipeMsg::Reveal(_)) => {

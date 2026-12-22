@@ -9,6 +9,7 @@ pub struct ViolationCode(pub u16);
 /// evidence. `ExecutionFailure` (a crash, unsupported ruleset, missing or malformed data) is a
 /// fault of the verifier or its inputs and never proves anything about a participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RuleError {
     InvalidAction(ViolationCode),
     ExecutionFailure(String),

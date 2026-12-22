@@ -20,6 +20,8 @@ pub(super) struct ResumeState {
     down_since: BTreeMap<ParticipantId, u64>,
     /// When each peer was last asked for epochs, to pace repeated requests.
     asked_at: BTreeMap<ParticipantId, u64>,
+    /// When the outstanding challenge to each peer was (re)sent, to pace repeats.
+    challenged_at: BTreeMap<ParticipantId, u64>,
 }
 
 /// Ticks between sync requests to the same peer.
@@ -57,6 +59,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     pub fn peer_down(&mut self, peer: ParticipantId, now: u64) {
         self.resume.proven.remove(&peer);
         self.resume.challenged.remove(&peer);
+        self.resume.challenged_at.remove(&peer);
         self.resume.down_since.entry(peer).or_insert(now);
         self.events
             .push_back(PipeEvent::Peer(PeerEvent::Down { peer }));
@@ -64,6 +67,25 @@ impl<R: StateMachine + Clone> Pipeline<R> {
 
     pub fn is_proven(&self, peer: &ParticipantId) -> bool {
         self.resume.proven.contains_key(peer)
+    }
+
+    /// A challenge or its proof can be lost like any message, and a peer that never proves
+    /// itself is never synced with: challenge again, with a fresh nonce, until it answers.
+    pub(super) fn repeat_challenges(&mut self, now: u64) {
+        let due: Vec<_> = self
+            .resume
+            .challenged
+            .keys()
+            .filter(|p| {
+                let at = *self.resume.challenged_at.entry(**p).or_insert(now);
+                now >= at + RESYNC_EVERY_TICKS
+            })
+            .copied()
+            .collect();
+        for peer in due {
+            self.peer_up(peer);
+            self.resume.challenged_at.insert(peer, now);
+        }
     }
 
     /// Peers whose grace period ran out are reported once; the application applies its policy
@@ -139,6 +161,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             return; // unsolicited, replayed or for another match: ignore
         }
         self.resume.challenged.remove(&from);
+        self.resume.challenged_at.remove(&from);
         if self
             .resume
             .proven

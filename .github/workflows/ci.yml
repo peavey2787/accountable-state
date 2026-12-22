@@ -7,11 +7,13 @@ permissions:
   contents: read
 jobs:
   # Reproducible release validation: exactly the committed Cargo.lock.
+  # Platform matrix: x86-64 Linux/Windows, arm64 Linux and macOS. The same committed vectors must
+  # come out on every architecture (determinism across CPUs).
   locked:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -77,11 +79,85 @@ jobs:
       - run: cargo clippy -p gv-wasm --target wasm32-unknown-unknown --locked -- -D warnings
       - run: wasm-pack test --node
         working-directory: adapters/wasm
+  # Browser matrix: the WASM binding in real headless browsers on their home platforms.
+  browsers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            browsers: firefox chrome
+          - os: windows-latest
+            browsers: edge
+          - os: macos-latest
+            browsers: safari
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: cargo install wasm-pack --locked
+      - name: Put the preinstalled Edge WebDriver on PATH
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "$EDGEWEBDRIVER" >> "$GITHUB_PATH"
+      - name: Enable the Safari WebDriver
+        if: runner.os == 'macOS'
+        run: sudo safaridriver --enable
+      - run: node scripts/wasm-browsers.mjs ${{ matrix.browsers }}
+  # Release gates: the API freeze, reproducible packages and the protocol models.
+  semver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: taiki-e/install-action@cargo-semver-checks
+      - run: node scripts/semver-check.mjs
+  reproducible:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: cargo install wasm-pack --locked
+      - run: node scripts/repro-check.mjs
+      - run: node scripts/inspect-release.mjs
+  model-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash scripts/model-check.sh
+      - run: bash scripts/model-check.sh --negative
   capi-hosts:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

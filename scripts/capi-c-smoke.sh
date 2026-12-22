@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 cargo build --locked -p gv-capi
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-lib=target/debug
+lib="$PWD/target/debug"
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pedantic -Iadapters/c/include \
-  adapters/c/tests/c/smoke.c -L"$lib" -lgv_capi -o "$dir/smoke"
-LD_LIBRARY_PATH="$lib" "$dir/smoke"
+  adapters/c/tests/c/smoke.c -L"$lib" -Wl,-rpath,"$lib" -lgv_capi -o "$dir/smoke"
+"$dir/smoke"

@@ -90,6 +90,12 @@ in [anti-cheat](https://github.com/peavey2787/anti-cheat).
   evidence of an older fork stays valid indefinitely as long as the signed heads are kept.
 * Pruning keeps the newest 8192 log entries; forks older than that are provable only if the
   earlier authenticator and a segment from a peer that kept it are available.
+* Certification thresholds must be a majority of the signers. With 4 signers and a threshold
+  of 2, players {0,1} and {2,3} can each certify a different batch set for the same epoch while
+  the halves cannot hear each other, and no signer has signed twice, so nobody can be accused:
+  a fork with no culprit. Quorum intersection rules this out, and the close vote depends on it
+  (`spec/CloseVote.tla`; `close_neg_minority` is the counterexample). Sessions with a minority
+  threshold are refused at start, unless every certificate also needs the authorities.
 * Hide-window reveal timing is a local deadline; the certified chain stalls on a withheld
   reveal while play continues.
 * ML-DSA signatures cost 3309 B each: about 250 kbps per direction for the full signed

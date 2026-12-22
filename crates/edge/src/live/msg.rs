@@ -134,6 +134,76 @@ pub struct Close {
     pub attempt: u8,
     pub batches: Vec<SignedEventBatch>,
 }
+
+/// What a node reports when it answers a close proposal (see the pipeline's `close` module).
+#[derive(Clone, Debug)]
+pub enum Signed {
+    /// Nothing: the node promises to sign the epoch only from a close of this attempt or later.
+    Nothing,
+    /// The full set it collected itself (the lowest rank).
+    Collected(Close),
+    /// The set of the close it adopted; that close's `attempt` gives the rank.
+    Closed(Close),
+}
+impl Signed {
+    /// Collected sets rank 0; a set from the close of attempt `a` ranks `a + 1`.
+    pub fn rank(&self) -> Option<u16> {
+        match self {
+            Self::Nothing => None,
+            Self::Collected(_) => Some(0),
+            Self::Closed(c) => Some(u16::from(c.attempt) + 1),
+        }
+    }
+    pub fn set(&self) -> Option<&Close> {
+        match self {
+            Self::Nothing => None,
+            Self::Collected(c) | Self::Closed(c) => Some(c),
+        }
+    }
+}
+
+/// Answer to a [`PipeMsg::CloseProposal`].
+#[derive(Clone, Debug)]
+pub struct CloseAck {
+    pub epoch_start: u64,
+    pub attempt: u8,
+    pub signed: Signed,
+}
+impl CloseAck {
+    fn encode(&self) -> Result<Vec<u8>, PipeError> {
+        let mut out = self.epoch_start.to_le_bytes().to_vec();
+        out.push(self.attempt);
+        match &self.signed {
+            Signed::Nothing => out.push(0),
+            Signed::Collected(c) => {
+                out.push(1);
+                out.extend_from_slice(&c.encode()?);
+            }
+            Signed::Closed(c) => {
+                out.push(2);
+                out.extend_from_slice(&c.encode()?);
+            }
+        }
+        Ok(out)
+    }
+    fn decode(b: &[u8]) -> Result<Self, PipeError> {
+        let bad = || PipeError::Malformed;
+        let (head, body) = b.split_at_checked(10).ok_or_else(bad)?;
+        let epoch_start = u64::from_le_bytes(head[..8].try_into().map_err(|_| bad())?);
+        let signed = match (head[9], body.is_empty()) {
+            (0, true) => Signed::Nothing,
+            (1, false) => Signed::Collected(Close::decode(body)?),
+            (2, false) => Signed::Closed(Close::decode(body)?),
+            _ => return Err(bad()),
+        };
+        Ok(Self {
+            epoch_start,
+            attempt: head[8],
+            signed,
+        })
+    }
+}
+
 impl Close {
     fn encode(&self) -> Result<Vec<u8>, PipeError> {
         let mut out = Vec::new();
@@ -185,6 +255,7 @@ impl Close {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum PipeMsg {
     /// Signed epoch input batch (public play).
     Batch(SignedEventBatch),
@@ -200,6 +271,12 @@ pub enum PipeMsg {
     Reveal(Opening),
     Seal(SignedSeal),
     Close(Close),
+    /// A coordinator asks to close an epoch without its silent participants.
+    CloseProposal {
+        epoch_start: u64,
+        attempt: u8,
+    },
+    CloseAck(CloseAck),
     /// Signed log head, once per epoch (accountability, never blocks play).
     Auth(Authenticator),
     Challenge(Challenge),
@@ -244,6 +321,15 @@ impl PipeMsg {
             Self::Anchor(a) => (13, a.as_ref().map_or_else(Vec::new, Authenticator::encode)),
             Self::Quorum(q) => (14, q.encode()),
             Self::Resume(r) => (15, r.encode().map_err(malformed)?),
+            Self::CloseProposal {
+                epoch_start,
+                attempt,
+            } => {
+                let mut body = epoch_start.to_le_bytes().to_vec();
+                body.push(*attempt);
+                (16, body)
+            }
+            Self::CloseAck(c) => (17, c.encode()?),
         };
         let mut out = Vec::with_capacity(body.len() + 1);
         out.push(tag);
@@ -283,6 +369,19 @@ impl PipeMsg {
             13 => Self::Anchor(Some(Authenticator::decode(body).map_err(malformed)?)),
             14 => Self::Quorum(QuorumMsg::decode(body).map_err(malformed)?),
             15 => Self::Resume(ResumeMsg::decode(body).map_err(malformed)?),
+            16 => {
+                let (start, attempt) = body.split_at_checked(8).ok_or(PipeError::Malformed)?;
+                let [attempt] = attempt else {
+                    return Err(PipeError::Malformed);
+                };
+                Self::CloseProposal {
+                    epoch_start: u64::from_le_bytes(
+                        start.try_into().map_err(|_| PipeError::Malformed)?,
+                    ),
+                    attempt: *attempt,
+                }
+            }
+            17 => Self::CloseAck(CloseAck::decode(body)?),
             _ => return Err(PipeError::Malformed),
         })
     }

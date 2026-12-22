@@ -17,6 +17,16 @@ command -v node >/dev/null 2>&1 || { echo "FAIL: Node.js is required for the ind
 node scripts/verify-vectors.mjs
 node scripts/verify-event-codec.mjs
 node scripts/bench-packing.mjs
+# Release gates: API freeze (cargo-semver-checks), reproducible packages, nothing private shipped.
+command -v cargo-semver-checks >/dev/null 2>&1 || { echo "FAIL: cargo-semver-checks is required for the API freeze gate"; exit 1; }
+node scripts/semver-check.mjs
+node scripts/repro-check.mjs
+node scripts/inspect-release.mjs
+# Browser matrix: the WASM binding inside real headless browsers.
+node scripts/wasm-browsers.mjs firefox chrome
+# Protocol models: TLC over every TLA+ configuration (needs Java).
+bash scripts/model-check.sh
+bash scripts/model-check.sh --negative
 # 2. Compatibility with the newest p2p-net main (Cargo.lock is left unchanged).
 sh scripts/newest-main-compat.sh
 # 3. Engine host smoke: Unity-style .NET P/Invoke of the C ABI.
