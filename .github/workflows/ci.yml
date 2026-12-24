@@ -141,6 +141,12 @@ jobs:
           node-version: '22'
       - run: cargo install wasm-pack --locked
       - run: node scripts/repro-check.mjs
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repro-mismatch-${{ matrix.os }}
+          path: target/repro-mismatch
+          if-no-files-found: ignore
       - run: node scripts/inspect-release.mjs
   model-check:
     runs-on: ubuntu-latest
