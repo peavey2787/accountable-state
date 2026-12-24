@@ -485,6 +485,25 @@ fn a_lost_batch_is_sent_again_before_the_close_could_leave_its_signer_out() {
 }
 
 #[test]
+fn an_epoch_waiting_for_signatures_resends_with_a_growing_gap() {
+    // Peer 1's checkpoints never reach peer 0, so peer 0 waits in one epoch for good. Each resend
+    // is queued on an ordered channel: at a fixed short gap a lossy link would fall ever further
+    // behind and the next epoch's messages would wait behind stale copies.
+    let mut n = net(vec![busy(1, 2400), busy(2, 2400)], config(), 2);
+    n.drop = Box::new(|from, _, o| from == 1 && matches!(o.msg, PipeMsg::Checkpoint(_)));
+    n.run(2400);
+    let mut copies = std::collections::BTreeMap::<u64, usize>::new();
+    for (_, o) in &n.peers[0].sent {
+        if let PipeMsg::Batch(b) = &o.msg {
+            *copies.entry(b.record.start_tick).or_default() += 1;
+        }
+    }
+    let most = copies.values().copied().max().unwrap_or(0);
+    assert!(most > 2, "the waiting epoch is still resent: {copies:?}");
+    assert!(most <= 12, "resends back off: {copies:?}");
+}
+
+#[test]
 fn a_close_adopts_the_set_a_peer_already_signed_when_its_author_then_dies() {
     // Peer 2's batch for the epoch at 40 reaches only peer 0, then peer 2 dies. Peer 0 signs the
     // full set; peer 1 never sees it and times out. A close without peer 2 would be a second set

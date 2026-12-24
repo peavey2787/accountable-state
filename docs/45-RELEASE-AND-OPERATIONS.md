@@ -70,6 +70,12 @@ over TCP on any OS. Its relay can drop, duplicate, delay and reorder gameplay fr
 at 5 % loss, 5 % duplication and 30 ms plus up to 60 ms jitter and requires every player to keep
 certifying with no accusation. Linux-only `tc netem` runs for the anti-cheat arena stay in that repository.
 
+While an epoch waits for signatures, a node sends its own batch, close and checkpoint again on a
+doubling gap: 10 ticks, then 20, 40 and so on up to 640, or half the close timeout when one is set.
+The session already retransmits lost frames in order, so a fixed short gap on a lossy link queued
+copies faster than the link drained them, and the next epoch's messages waited behind stale ones
+until certification stopped (`an_epoch_waiting_for_signatures_resends_with_a_growing_gap`).
+
 `players_survive_repeated_crashes_and_power_cuts_at_random_points` (same file) repeats, under 2 %
 loss and duplication with 10 ms plus up to 20 ms jitter: pick a player, a persistence failpoint
 (journal write, torn write, sync, compaction, rename, directory sync), an occurrence and an action
