@@ -718,8 +718,10 @@ impl Auditor {
 
     /// A peer's batch seen: any overlapping, disagreeing earlier batch is proof.
     pub fn observe_batch(&mut self, b: &SignedEventBatch) {
-        // Signature checks are expensive (ML-DSA), so only batches whose tick ranges overlap
-        // are paired; non-overlapping batches cannot conflict.
+        // Signature checks are expensive (ML-DSA), so only records that really disagree on a
+        // tick they both cover are paired: copies (resends, duplicates, close proposals; signing
+        // is randomized, so a re-signed copy differs only in its signature) and batches that
+        // agree on their overlap are not conflicts. The ledger applies the same rule.
         let (start, end) = (
             b.record.start_tick,
             b.record.start_tick + u64::from(b.record.tick_count),
@@ -732,12 +734,18 @@ impl Auditor {
                     old.record.start_tick,
                     old.record.start_tick + u64::from(old.record.tick_count),
                 );
-                old.record.participant == b.record.participant && os < end && start < oe
+                old.record.participant == b.record.participant
+                    && os < end
+                    && start < oe
+                    && matches!(old.record.first_disagreement(&b.record), Ok(Some(_)))
             })
             .cloned()
             .collect();
         for old in overlapping {
             self.submit(&Evidence::ConflictingBatches(old, b.clone()), true);
+        }
+        if self.their_batches.iter().any(|old| old.record == b.record) {
+            return;
         }
         if self.their_batches.len() >= MAX_BATCH_CACHE {
             self.their_batches.remove(0);
@@ -753,7 +761,7 @@ impl Auditor {
             .iter()
             .filter(|old| {
                 old.signer == c.signer
-                    && old.claim.epoch_start == c.claim.epoch_start
+                    && old.claim.same_slot(&c.claim)
                     && old.claim.digest() != c.claim.digest()
             })
             .cloned()

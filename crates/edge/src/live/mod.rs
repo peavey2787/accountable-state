@@ -19,6 +19,8 @@ pub use timeline::{AdvanceError, Prediction, Timeline, TimelineStats};
 #[cfg(test)]
 mod anchor_tests;
 #[cfg(test)]
+mod conflict_detection_tests;
+#[cfg(test)]
 mod netsim;
 #[cfg(test)]
 mod pipeline_tests;

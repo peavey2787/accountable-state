@@ -150,38 +150,20 @@ impl Evidence {
                 if x.participant != y.participant || x.match_id != y.match_id {
                     return Err(EvidenceError::NotAViolation);
                 }
-                let lo = x.start_tick.max(y.start_tick);
-                let hi = (x.start_tick + u64::from(x.tick_count))
-                    .min(y.start_tick + u64::from(y.tick_count));
-                let mut t = lo;
-                while t < hi {
-                    let ex = x
-                        .events_at((t - x.start_tick) as u32)
-                        .map_err(|_| EvidenceError::Malformed)?;
-                    let ey = y
-                        .events_at((t - y.start_tick) as u32)
-                        .map_err(|_| EvidenceError::Malformed)?;
-                    if ex != ey {
-                        return Ok(Proof::Equivocation(x.participant));
-                    }
-                    t += 1;
+                match x
+                    .first_disagreement(y)
+                    .map_err(|_| EvidenceError::Malformed)?
+                {
+                    Some(_) => Ok(Proof::Equivocation(x.participant)),
+                    // Agreeing overlap (e.g. a re-signed prefix) is not equivocation.
+                    None => Err(EvidenceError::NotAViolation),
                 }
-                // Agreeing overlap (e.g. a re-signed prefix) is not equivocation.
-                Err(EvidenceError::NotAViolation)
             }
             Self::ConflictingCheckpoints(a, b) => {
                 a.verify().map_err(|_| EvidenceError::BadSignature)?;
                 b.verify().map_err(|_| EvidenceError::BadSignature)?;
                 let (x, y) = (&a.claim, &b.claim);
-                if a.signer != b.signer
-                    || x.match_id != y.match_id
-                    || x.session != y.session
-                    || x.ruleset != y.ruleset
-                    || x.epoch_start != y.epoch_start
-                    || x.epoch_length != y.epoch_length
-                    || x.previous_checkpoint != y.previous_checkpoint
-                    || x.digest() == y.digest()
-                {
+                if a.signer != b.signer || !x.same_slot(y) || x.digest() == y.digest() {
                     return Err(EvidenceError::NotAViolation);
                 }
                 Ok(Proof::Equivocation(a.signer))

@@ -105,6 +105,17 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CheckpointEr
 
 impl Checkpoint {
     pub const SERIALIZED_SIZE: usize = 1 + 32 * 7 + 8 + 4;
+
+    /// Both claims cover the same epoch of the same chain: only then can two different claims
+    /// from one signer be equivocation (a claim over a different window is a different statement).
+    pub fn same_slot(&self, other: &Self) -> bool {
+        self.match_id == other.match_id
+            && self.session == other.session
+            && self.ruleset == other.ruleset
+            && self.epoch_start == other.epoch_start
+            && self.epoch_length == other.epoch_length
+            && self.previous_checkpoint == other.previous_checkpoint
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(Self::SERIALIZED_SIZE);
         v.push(WIRE_VERSION);

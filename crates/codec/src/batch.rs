@@ -188,6 +188,22 @@ impl EventBatch {
         })
     }
 
+    /// The first absolute tick both records cover on which they apply different payloads.
+    /// Records that agree wherever they overlap (a re-signed prefix, a longer batch over the same
+    /// ticks, a copy) have none.
+    pub fn first_disagreement(&self, other: &Self) -> Result<Option<u64>, CodecError> {
+        let lo = self.start_tick.max(other.start_tick);
+        let hi = (self.start_tick + u64::from(self.tick_count))
+            .min(other.start_tick + u64::from(other.tick_count));
+        for t in lo..hi {
+            let mine = self.events_at((t - self.start_tick) as u32)?;
+            if mine != other.events_at((t - other.start_tick) as u32)? {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
     /// The held payload at a relative tick; `None` for discrete streams.
     pub fn held_at(&self, offset: u32) -> Result<Option<&[u8]>, CodecError> {
         match self.body {
