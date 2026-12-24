@@ -20,17 +20,17 @@ export function version() {
   return meta.packages.find((p) => p.name === 'gv-capi').version;
 }
 
-// `native` adds the host linker's reproducibility flag: MSVC's /Brepro drops timestamps, and Apple
-// ld's -oso_prefix drops the build directory from object-file references. wasm links with rust-lld.
+// `native` adds the host's reproducibility flag: MSVC's /Brepro drops timestamps; on macOS the
+// debug stabs name each build's object files by path (rustc's temporary directory included), so
+// they are stripped (release builds carry no debug info). wasm links with rust-lld.
 const NATIVE_LINK = {
-  win32: () => ' -C link-arg=/Brepro',
-  darwin: (targetDir) => ` -C link-arg=-Wl,-oso_prefix,${targetDir}`,
+  win32: ' -C link-arg=/Brepro',
+  darwin: ' -C strip=debuginfo',
 };
 
 function reproducibleEnv(targetDir, { native }) {
   const remap = `--remap-path-prefix=${root}=/src --remap-path-prefix=${os.homedir()}=~`;
-  const flag = NATIVE_LINK[process.platform];
-  const link = native && flag ? flag(targetDir) : '';
+  const link = native ? (NATIVE_LINK[process.platform] ?? '') : '';
   return { ...process.env, CARGO_TARGET_DIR: targetDir, RUSTFLAGS: remap + link };
 }
 
