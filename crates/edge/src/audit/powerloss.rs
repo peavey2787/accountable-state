@@ -127,16 +127,28 @@ pub fn dir_synced(dir: &Path) {
     });
 }
 
-/// The power cut: put every tracked path back to what stable storage holds.
+/// The power cut: put every tracked path back to what stable storage holds. Each path changes
+/// in one step, so a process killed partway through the cut leaves every file either as it was
+/// (its unsynced data happened to reach the disk) or as the cut leaves it: states a real power
+/// cut can produce. Rewriting a file in place could leave it torn, which no real cut does to a
+/// file that is only ever replaced whole.
 pub fn lose_unsynced() {
     with_ledger(|m| {
         for (path, e) in m.iter() {
             let _ = match &e.durable {
-                Some(data) => std::fs::write(path, data),
+                Some(data) => put_back(path, data),
                 None => std::fs::remove_file(path).or(Ok(())),
             };
         }
     });
+}
+
+fn put_back(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut sibling = path.as_os_str().to_owned();
+    sibling.push(".powercut");
+    let sibling = PathBuf::from(sibling);
+    std::fs::write(&sibling, data)?;
+    std::fs::rename(&sibling, path)
 }
 
 #[cfg(test)]
@@ -192,6 +204,19 @@ mod tests {
         lose_unsynced();
         let (_, records) = RecordFile::open(&log).unwrap();
         assert_eq!(records, vec![b"a".to_vec()]);
+
+        // The cut swaps a file whole instead of rewriting it in place: a reader that opened it
+        // before still reads every byte it had, so a kill during the cut cannot tear it.
+        let whole = d.join("whole");
+        replace_file(&whole, b"synced").unwrap();
+        std::fs::write(&whole, b"written, never synced").unwrap();
+        let mut before = std::fs::File::open(&whole).unwrap();
+        lose_unsynced();
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut before, &mut seen).unwrap();
+        assert_eq!(seen, b"written, never synced");
+        assert_eq!(std::fs::read(&whole).unwrap(), b"synced");
+        drop(before);
 
         deactivate();
         std::fs::remove_dir_all(&d).unwrap();
