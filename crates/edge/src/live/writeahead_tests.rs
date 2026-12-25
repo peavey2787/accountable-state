@@ -256,11 +256,7 @@ fn crash_child() {
     }
     let len = au.log().len();
     au.attach_store(Box::new(store), len, top);
-    let mut wire = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("wire"))
-        .unwrap();
+    let mut wire = open_wire(&dir);
     let mut now = len * 20;
     for i in 0..epochs {
         now += 20;
@@ -305,14 +301,36 @@ fn spawn_child(dir: &Path, epochs: u64, nonce: u8, fp: Option<&str>, unsafe_orde
     c.status().unwrap().success()
 }
 
+/// The wire, ready for appending. A kill can cut the last record short (Linux stops a write that
+/// spans pages when a fatal signal arrives); that head never reached the opponent, and appending
+/// after it would shift every later record, so it is dropped first.
+fn open_wire(dir: &Path) -> fs::File {
+    let path = dir.join("wire");
+    let whole = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let len = whole.metadata().unwrap().len();
+    whole
+        .set_len(len - len % Authenticator::WIRE_SIZE as u64)
+        .unwrap();
+    fs::OpenOptions::new().append(true).open(&path).unwrap()
+}
+
+/// Every whole record on the wire, each a head this participant signed.
 fn sent_heads(dir: &Path) -> Vec<Authenticator> {
     let mut b = Vec::new();
     if let Ok(mut f) = fs::File::open(dir.join("wire")) {
         f.read_to_end(&mut b).unwrap();
     }
-    b.chunks(Authenticator::WIRE_SIZE)
-        .filter(|c| c.len() == Authenticator::WIRE_SIZE)
-        .map(|c| Authenticator::decode(c).unwrap())
+    b.chunks_exact(Authenticator::WIRE_SIZE)
+        .map(|c| {
+            let a = Authenticator::decode(c).unwrap();
+            a.verify().expect("the wire holds whole signed heads");
+            a
+        })
         .collect()
 }
 
