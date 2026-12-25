@@ -22,6 +22,9 @@ pub(super) struct ResumeState {
     asked_at: BTreeMap<ParticipantId, u64>,
     /// When the outstanding challenge to each peer was (re)sent, to pace repeats.
     challenged_at: BTreeMap<ParticipantId, u64>,
+    /// This node started from a restored chain or fetched epochs from a peer: it asks its proven
+    /// peers until one shows it holds nothing newer, then reports `PeerEvent::CaughtUp`.
+    catching_up: bool,
 }
 
 /// Ticks between sync requests to the same peer.
@@ -32,10 +35,11 @@ fn nonce() -> [u8; 16] {
 }
 
 impl ResumeState {
-    pub(super) fn new(incarnation: u64) -> Self {
+    /// `catching_up` for a node that starts from a restored chain rather than from genesis.
+    pub(super) fn new(catching_up: bool) -> Self {
         Self {
-            incarnation,
             session_id: nonce(),
+            catching_up,
             ..Self::default()
         }
     }
@@ -117,16 +121,41 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     /// A proven peer is working on a tick beyond my verified head: fetch what I am missing
     /// (rate-limited per peer; the peer's answer is verified like any other).
     pub(super) fn note_peer_ahead(&mut self, from: ParticipantId, their_tick: u64, now: u64) {
-        let tip = self.ws();
-        let due = self
-            .resume
-            .asked_at
-            .get(&from)
-            .is_none_or(|t| now >= t + RESYNC_EVERY_TICKS);
-        if their_tick > tip && due && self.resume.proven.contains_key(&from) {
-            self.resume.asked_at.insert(from, now);
-            self.send(from, ResumeMsg::Sync { tip });
+        if their_tick > self.ws() && self.sync_due(&from, now) && self.is_proven(&from) {
+            self.ask_sync(from, now);
         }
+    }
+
+    /// A node catching up asks every proven peer again, paced, until one shows it holds nothing
+    /// newer: a reply can be lost, and a node that reached the head by certifying with the group
+    /// has no epochs left to fetch.
+    pub(super) fn repeat_sync(&mut self, now: u64) {
+        if !self.resume.catching_up {
+            return;
+        }
+        let due: Vec<_> = self
+            .resume
+            .proven
+            .keys()
+            .filter(|p| self.sync_due(p, now))
+            .copied()
+            .collect();
+        for peer in due {
+            self.ask_sync(peer, now);
+        }
+    }
+
+    fn sync_due(&self, peer: &ParticipantId, now: u64) -> bool {
+        self.resume
+            .asked_at
+            .get(peer)
+            .is_none_or(|t| now >= t + RESYNC_EVERY_TICKS)
+    }
+
+    fn ask_sync(&mut self, peer: ParticipantId, now: u64) {
+        self.resume.asked_at.insert(peer, now);
+        let tip = self.ws();
+        self.send(peer, ResumeMsg::Sync { tip });
     }
 
     pub(super) fn on_resume(&mut self, from: ParticipantId, msg: ResumeMsg) {
@@ -152,7 +181,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             &self.key,
         );
         self.send(from, ResumeMsg::Proof(proof));
-        self.send(from, ResumeMsg::Sync { tip });
+        self.ask_sync(from, self.clock);
     }
 
     fn on_proof(&mut self, from: ParticipantId, p: SignedProof) {
@@ -200,6 +229,22 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             return;
         }
         let before = self.ws();
+        self.adopt_epochs(epochs);
+        let reached = self.ws();
+        if reached > before {
+            self.realign(before, reached);
+            self.resume.catching_up = true;
+        }
+        if tip <= reached {
+            self.caught_up(reached);
+        } else if reached > before {
+            self.ask_sync(from, self.clock);
+        }
+    }
+
+    /// Apply, in order, the epochs that continue the chain head.
+    fn adopt_epochs(&mut self, epochs: &[CertifiedEpoch]) {
+        let before = self.ws();
         for cert in epochs {
             if cert.evidence.accused.claim.epoch_start != self.ws() {
                 continue; // already have it, or a gap this peer cannot fill
@@ -214,16 +259,13 @@ impl<R: StateMachine + Clone> Pipeline<R> {
                 break;
             }
         }
-        let reached = self.ws();
-        if reached == before {
-            return;
-        }
-        self.realign(before, reached);
-        if tip > reached {
-            self.send(from, ResumeMsg::Sync { tip: reached });
-        } else {
+    }
+
+    /// A peer holds no certified epoch beyond `tick`: a node that was catching up is current.
+    fn caught_up(&mut self, tick: u64) {
+        if std::mem::take(&mut self.resume.catching_up) {
             self.events
-                .push_back(PipeEvent::Peer(PeerEvent::CaughtUp { tick: reached }));
+                .push_back(PipeEvent::Peer(PeerEvent::CaughtUp { tick }));
         }
     }
 

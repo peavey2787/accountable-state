@@ -85,6 +85,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             return None;
         }
         let rules = replica.rules.clone();
+        let restored = replica.next_tick() > 0;
         let auditor = Auditor::new(
             key.clone(),
             &session.roster,
@@ -110,7 +111,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             auditor,
             epoch_done: false,
             last_peer_checkpoint: None,
-            resume: resume::ResumeState::new(0),
+            resume: resume::ResumeState::new(restored),
             signed_floor: 0,
             restorable: Vec::new(),
             promise_floor: None,
@@ -200,6 +201,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         self.resend_unsettled(now);
         self.expire_grace(now);
         self.repeat_challenges(now);
+        self.repeat_sync(now);
         if std::mem::take(&mut self.epoch_done) {
             self.auditor.on_epoch(now);
         }

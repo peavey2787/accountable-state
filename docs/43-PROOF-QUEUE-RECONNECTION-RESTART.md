@@ -57,6 +57,13 @@ and fetches only the epochs certified since from its peers. Peers keep just the 
 match: the crash soak stalled exactly there, about 256 epochs in
 (`a_restarted_node_resumes_from_the_archive_it_saved`).
 
+A node that starts from a restored chain keeps asking its proven peers, every 20 ticks, until one
+answers that it holds no newer certified epoch; only then does it report `CaughtUp`. A node
+restarted straight after a crash is often already at the group's head, or gets there by certifying
+with the group, so a rule that reported `CaughtUp` only after fetching epochs left it waiting
+forever; the soak timed out on exactly that
+(`a_process_restarted_at_the_head_still_reports_that_it_caught_up`).
+
 The pipeline also enforces the floor in memory (`Pipeline::forbid_signing_below`, seeded from the
 watermark), starts the close timer from the local clock rather than from a tick number (a
 restarted node would otherwise close its epoch alone at once), and drops batches that start

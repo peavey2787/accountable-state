@@ -2,16 +2,39 @@
 //! from certified epochs; replayed, forged and duplicate claims are refused.
 use super::msg::{Dest, PipeMsg};
 use super::netsim::{busy, config, net_with, Net, MATCH};
-use super::pipeline::{PeerEvent, PipeEvent};
+use super::pipeline::{PeerEvent, PipeEvent, PipelineConfig};
 use super::resume::{ResumeMsg, SignedProof};
+use super::Pipeline;
 use crate::fixtures::Cast;
+use crate::CertifiedEpoch;
 use gv_core::Certification;
+
+fn trio_config() -> PipelineConfig {
+    let mut cfg = config();
+    cfg.close_after_ticks = Some(60);
+    cfg
+}
 
 fn trio() -> Net {
     let cast = Cast::with_policy(3, MATCH, Certification::Threshold { min: 2 });
-    let mut cfg = config();
-    cfg.close_after_ticks = Some(60);
-    net_with(cast, vec![busy(1, 900), busy(2, 900), busy(3, 900)], cfg, 2)
+    net_with(
+        cast,
+        vec![busy(1, 900), busy(2, 900), busy(3, 900)],
+        trio_config(),
+        2,
+    )
+}
+
+/// Peer `i` restarts as a new process from an archive of everything peer `from` certified.
+fn restart_from(n: &mut Net, i: usize, from: usize) {
+    let mut replica = n.cast.replica().live();
+    for e in n.peers[from].pipe.replica().accepted() {
+        let cert = CertifiedEpoch::from_accepted(e, &n.cast.session).expect("certified");
+        replica.apply_certified(&cert).expect("restores");
+    }
+    let mut pipe = Pipeline::new(n.cast.keys[i].clone(), replica, trio_config()).expect("pipeline");
+    pipe.auditor_mut().use_ephemeral_store_for_tests();
+    n.peers[i].pipe = pipe;
 }
 
 fn reconnect(n: &mut Net, i: usize) {
@@ -33,6 +56,12 @@ fn peer_events(n: &Net, i: usize) -> Vec<PeerEvent> {
         .collect()
 }
 
+fn caught_up(n: &Net, i: usize) -> bool {
+    peer_events(n, i)
+        .iter()
+        .any(|e| matches!(e, PeerEvent::CaughtUp { .. }))
+}
+
 #[test]
 fn an_absent_peer_resumes_and_catches_up_from_certified_epochs() {
     let mut n = trio();
@@ -49,10 +78,67 @@ fn an_absent_peer_resumes_and_catches_up_from_certified_epochs() {
         "peer 2 reached {} of {ahead}",
         n.peers[2].pipe.verified_tick()
     );
-    assert!(peer_events(&n, 2)
-        .iter()
-        .any(|e| matches!(e, PeerEvent::CaughtUp { .. })));
+    assert!(caught_up(&n, 2));
     assert!(n.violations(0).is_empty() && n.violations(2).is_empty());
+}
+
+#[test]
+fn a_process_restarted_at_the_head_still_reports_that_it_caught_up() {
+    // Its archive already holds everything the group certified, so there is nothing to fetch:
+    // a peer's reply holding nothing newer is what tells it that it is current.
+    let mut n = trio();
+    n.offline[2] = true;
+    n.run(300);
+    restart_from(&mut n, 2, 0);
+    let restored = n.peers[2].pipe.verified_tick();
+    assert!(restored >= 100, "the archive holds the group's play");
+    n.offline[2] = false;
+    reconnect(&mut n, 2);
+    n.run(120);
+    assert!(caught_up(&n, 2), "{:?}", peer_events(&n, 2));
+    assert!(
+        n.peers[2].pipe.verified_tick() > restored,
+        "it plays on with the group"
+    );
+    assert!(n.violations(0).is_empty() && n.violations(2).is_empty());
+}
+
+#[test]
+fn a_restarted_process_asks_again_until_a_peer_shows_it_holds_nothing_newer() {
+    // A reply can be lost, and a process that reached the head by certifying with the group
+    // has no epochs left to fetch: it keeps asking until a reply says it is current.
+    let mut n = trio();
+    n.offline[2] = true;
+    n.run(300);
+    restart_from(&mut n, 2, 0);
+    let tip = n.peers[2].pipe.verified_tick();
+    // Only the restarted process runs; the test plays peer 1, and every reply it sends is lost.
+    n.offline = vec![true, true, false];
+    let peer = n.cast.keys[1].id();
+    n.peers[2].pipe.peer_up(peer);
+    let nonce = challenge_nonce(&mut n, 2);
+    let proof = SignedProof::sign(MATCH, 1, [4; 16], tip, nonce, &n.cast.keys[1]);
+    n.inject(2, 1, PipeMsg::Resume(ResumeMsg::Proof(proof)));
+    n.run(45);
+    let asked = n.peers[2]
+        .sent
+        .iter()
+        .filter(|(_, o)| {
+            matches!(o.to, Dest::Peer(p) if p == peer)
+                && matches!(o.msg, PipeMsg::Resume(ResumeMsg::Sync { .. }))
+        })
+        .count();
+    assert!(asked >= 2, "asked {asked} times");
+    assert!(!caught_up(&n, 2), "no reply has arrived");
+    n.inject(
+        2,
+        1,
+        PipeMsg::Resume(ResumeMsg::Epochs {
+            epochs: vec![],
+            tip,
+        }),
+    );
+    assert!(caught_up(&n, 2), "{:?}", peer_events(&n, 2));
 }
 
 #[test]

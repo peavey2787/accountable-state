@@ -161,7 +161,8 @@ pub enum PeerEvent {
     Superseded {
         peer: ParticipantId,
     },
-    /// This node caught up to the certified chain at `tick`.
+    /// This node, which started from a restored chain or fetched certified epochs from a peer,
+    /// is current: a peer showed it holds no certified epoch beyond `tick`.
     CaughtUp {
         tick: u64,
     },
