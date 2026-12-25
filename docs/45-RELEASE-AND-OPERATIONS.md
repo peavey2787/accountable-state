@@ -9,7 +9,7 @@ Every release is built from a clean, committed tree with the committed `Cargo.lo
 | `sbom.cdx.json` | same | CycloneDX 1.5 component list from `cargo metadata --locked`, with licenses and registry checksums from `Cargo.lock` (replaces `cargo-cyclonedx`, which is not installed) |
 | `SHA256SUMS` | same | the `git archive` tarball, `Cargo.lock`, and every built artifact named on the command line |
 | scan result | same, and `node scripts/inspect-release.mjs` | no private key blocks and no local build paths inside artifacts; no key files, VCS data or build output in what git would publish |
-| reproducibility | `node scripts/repro-check.mjs` | two independent builds of every package (C ABI and WASM) are byte-identical (paths remapped, `/Brepro` on Windows, deterministic tars) |
+| reproducibility | `node scripts/repro-check.mjs` | two independent builds of every package (C ABI and WASM) are byte-identical (paths remapped, `/Brepro` on Windows, `@rpath` install name on macOS, deterministic tars; a mismatching package is kept for comparison and CI uploads it) |
 | attestation | `actions/attest-build-provenance` in `.github/workflows/release.yml` | a signed SLSA provenance statement, verifiable with `gh attestation verify <file> --repo <owner>/accountable-state`, binds every published file to the workflow run and commit that built it |
 
 ### Packages
