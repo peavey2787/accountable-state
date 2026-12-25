@@ -21,7 +21,7 @@ pub use config::{
 };
 
 use super::auditor::{AuditEvent, Auditor};
-use super::msg::{Outgoing, PipeMsg};
+use super::msg::{Outgoing, PipeMsg, SignedEpoch};
 use crate::audit::Evidence;
 use crate::{MatchReplica, SignedCheckpoint, StateMachine};
 use answers::ReplicaAnswers;
@@ -67,6 +67,10 @@ pub struct Pipeline<R: StateMachine + Clone> {
     /// Epoch (and close attempt) an earlier process of this identity promised to sign only from
     /// a close of that attempt or later.
     promise_floor: Option<(u64, u8)>,
+    /// The set behind the newest checkpoint this node signed.
+    signed_epoch: Option<SignedEpoch>,
+    /// The set behind an earlier process's newest checkpoint, signed again as its epoch comes up.
+    restorable_epoch: Option<SignedEpoch>,
 }
 
 impl<R: StateMachine + Clone> Pipeline<R> {
@@ -116,6 +120,8 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             signed_floor: 0,
             restorable: Vec::new(),
             promise_floor: None,
+            signed_epoch: None,
+            restorable_epoch: None,
         })
     }
     /// The durable per-storage open counter: a larger one supersedes an older process of the
@@ -172,6 +178,12 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     pub fn last_peer_checkpoint(&self) -> Option<&SignedCheckpoint> {
         self.last_peer_checkpoint.as_ref()
     }
+    /// The batch set behind the newest checkpoint this node signed. The host records it durably
+    /// before that checkpoint leaves and hands it to a restarted process
+    /// ([`Self::restore_signed_epoch`]).
+    pub fn signed_epoch(&self) -> Option<&SignedEpoch> {
+        self.signed_epoch.as_ref()
+    }
     pub fn match_id(&self) -> MatchId {
         self.session.match_id
     }
@@ -194,6 +206,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     /// Call after every simulated tick (`now` = number of ticks simulated).
     pub fn tick(&mut self, now: u64, own: OwnInputs<'_>) {
         self.clock = self.clock.max(now);
+        self.restore_signed_due();
         self.restore_due();
         self.propose_or_respond(now, own);
         self.drive_sealed(now, own);
@@ -239,6 +252,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     /// A message from `from`, whose identity the transport has authenticated.
     pub fn on_message(&mut self, from: ParticipantId, msg: PipeMsg, now: u64, own: OwnInputs<'_>) {
         self.clock = self.clock.max(now);
+        self.restore_signed_due();
         match msg {
             PipeMsg::Batch(b) => {
                 self.note_peer_ahead(from, b.record.start_tick, now);

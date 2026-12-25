@@ -52,9 +52,9 @@ Keys never move between roles, and no key is ever shared between matches' trust 
 * **Player identity key.** A player is its ML-DSA-65 verifying key. Rotating it creates a new
   participant id, which is a new roster entry: do it between matches by generating a new key,
   registering it with the match organiser, and retiring the old key file. Evidence already issued
-  against the old key remains verifiable forever because it carries the key. Each node keeps a
-  `.signed-through` mark beside its storage; delete it only together with the old identity, never
-  while keeping the key.
+  against the old key remains verifiable forever because it carries the key. Each node keeps
+  `.signed-through`, `.close-promise` and `.signed-epoch` records beside its storage; delete them
+  only together with the old identity, never while keeping the key.
 * **Witness keys.** The pinned witness set is part of the node configuration (`Config::witnesses`)
   and of verification (`Equivocation { witnesses }`). To rotate, publish the new set for new matches
   and run old matches to completion under the old set; a witness is never edited in place during a

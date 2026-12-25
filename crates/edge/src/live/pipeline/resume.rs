@@ -286,5 +286,6 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             sealed: false,
         });
         self.epoch_done = true;
+        self.restore_signed_due();
     }
 }

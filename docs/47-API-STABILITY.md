@@ -11,7 +11,7 @@ shares one version (`[workspace.package]` in `Cargo.toml`); a release is the tag
 | C ABI (`adapters/c/include/gv_proofs.h`, `gv-capi`) | existing functions keep their symbol, signature and meaning; functions may be added |
 | WASM binding (`gv-wasm`, the JavaScript API of the browser package) | existing exports keep their names, arguments and results |
 | Wire and evidence formats (`GV-EVIDENCE-PACKAGE/V1`, `GV-WITNESS/V1`, pipeline tags 1 to 17, [34](34-WIRE-FORMATS.md)) | bytes written by any 1.x release are read by every later 1.x release; a new message gets a new tag, never a new meaning for an old one |
-| Durable storage (watermark, close promise, journals, record files) | a store written by any 1.x release opens under every later 1.x release (`tests/migration.rs`) |
+| Durable storage (watermark, close promise, signed epoch, journals, record files) | a store written by any 1.x release opens under every later 1.x release (`tests/migration.rs`) |
 
 A change that breaks any row needs a new major version.
 
@@ -50,9 +50,9 @@ minority-threshold rosters, which [35](35-ACCOUNTABILITY-GUARANTEES.md) shows co
   ([35](35-ACCOUNTABILITY-GUARANTEES.md#limits)).
 * **Close vote on the wire.** Tags 16 `CloseProposal` and 17 `CloseAck` are new, and a close now
   comes from a numbered attempt. A 0.1.0 peer cannot take part in a 1.0.0 match.
-* **New durable file.** Each node keeps a `.close-promise` file beside its storage; deleting it
-  while keeping the identity can let the node vote against its own promise. Treat it like
-  `.signed-through`.
+* **New durable files.** Each node keeps `.close-promise` and `.signed-epoch` files beside its
+  storage; deleting either while keeping the identity can let the node vote against its own
+  promise or sign a second checkpoint for an epoch. Treat them like `.signed-through`.
 * **Restarts replay the saved archive.** With `Config::resume` unset, `open` replays the
   certified archive the node saved at its storage base instead of starting empty (peers keep only
   recent epochs, so a node that started empty could not rejoin a long match). A file there that

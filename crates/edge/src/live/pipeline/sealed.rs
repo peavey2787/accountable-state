@@ -243,7 +243,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             }
             if let Some(inputs) = self.revealed_cell(&mut w) {
                 self.sealed.window = Some(w);
-                self.begin_epoch(inputs, true, now);
+                self.begin_epoch(inputs, true, None, now);
                 return;
             }
         }

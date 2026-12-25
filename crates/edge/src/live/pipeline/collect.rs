@@ -370,7 +370,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         };
         let inputs = self.epoch_inputs(end, &slots);
         self.collect.reset_epoch();
-        self.begin_epoch(inputs, false, now);
+        self.begin_epoch(inputs, false, None, now);
     }
     fn epoch_inputs(&self, end: u64, slots: &[usize]) -> Vec<Option<SignedEventBatch>> {
         let mut inputs = vec![None; self.session.roster.len()];

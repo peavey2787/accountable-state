@@ -4,7 +4,7 @@
 //! evidence before anyone is accused.
 use super::config::{PipeEvent, Violation, ViolationKind};
 use super::Pipeline;
-use crate::live::msg::{Close, Outgoing, PipeMsg, Signed};
+use crate::live::msg::{Close, Outgoing, PipeMsg, SignedEpoch};
 use crate::{
     verify_checkpoint_evidence_with, Checkpoint, CheckpointEvidence, EvidenceVerdict,
     InputViolation, SignedCheckpoint, StateMachine,
@@ -56,29 +56,29 @@ impl Certify {
         self.sealed
     }
     /// The batch set this node signed the epoch's checkpoint over, and where it came from.
-    pub(super) fn signed_set(&self) -> Signed {
-        let set = |attempt| Close {
-            epoch_start: self.start,
-            tick_count: u32::try_from(self.end - self.start).unwrap_or(0),
-            attempt,
-            batches: self.inputs.iter().flatten().cloned().collect(),
-        };
-        match &self.close {
-            Some(c) => Signed::Closed(set(c.attempt)),
-            None => Signed::Collected(set(0)),
+    pub(super) fn signed_epoch(&self) -> SignedEpoch {
+        SignedEpoch {
+            set: Close {
+                epoch_start: self.start,
+                tick_count: u32::try_from(self.end - self.start).unwrap_or(0),
+                attempt: self.close.as_ref().map_or(0, |c| c.attempt),
+                batches: self.inputs.iter().flatten().cloned().collect(),
+            },
+            closed: self.close.is_some(),
+            sealed: self.sealed,
         }
-    }
-    pub(super) fn set_close(&mut self, close: Close) {
-        self.close = Some(close);
     }
 }
 
 impl<R: StateMachine + Clone> Pipeline<R> {
-    /// Stage the admitted inputs, replay them, then sign and broadcast the resulting checkpoint.
+    /// Stage the admitted inputs (the full set this node collected, the set of `close`, or a
+    /// sealed window's revealed set), replay them, then sign and broadcast the resulting
+    /// checkpoint.
     pub(super) fn begin_epoch(
         &mut self,
         inputs: Vec<Option<SignedEventBatch>>,
         sealed: bool,
+        close: Option<Close>,
         now: u64,
     ) {
         let start = self.ws();
@@ -120,8 +120,9 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             resend_gap: RESEND_EVERY_TICKS,
             liars: Vec::new(),
             judged: Vec::new(),
-            close: None,
+            close,
         });
+        self.signed_epoch = Some(cert.signed_epoch());
         self.judge_own_claim(&mut cert);
         self.stage = Stage::Certify(cert);
         for sig in std::mem::take(&mut self.early_ckpt) {
@@ -343,6 +344,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         let ws = self.ws();
         self.collect.drop_before(ws);
         self.epoch_done = true;
+        self.restore_signed_due();
     }
 }
 

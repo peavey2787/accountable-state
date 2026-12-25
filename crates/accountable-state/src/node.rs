@@ -87,6 +87,9 @@ impl<M: StateMachine + Clone> AccountableState<M> {
         if let Some((epoch, attempt)) = watermark.promised() {
             pipe.keep_close_promise(epoch, attempt);
         }
+        if let Some(epoch) = watermark.signed_epoch() {
+            pipe.restore_signed_epoch(epoch);
+        }
         for w in &config.witnesses {
             pipe.auditor_mut().admit_witness(*w);
         }
@@ -364,7 +367,8 @@ impl<M: StateMachine + Clone> AccountableState<M> {
         if let PipeMsg::Auth(a) = &out.msg {
             self.queue_for_witness(WitnessOut::Auth(Box::new(a.clone())));
         }
-        if let Err(e) = self.watermark.before_release(&out.msg, &self.me) {
+        let signed = self.pipe.signed_epoch();
+        if let Err(e) = self.watermark.before_release(&out.msg, &self.me, signed) {
             return Some(Output::Event(PipeEvent::Fault(format!(
                 "signed message withheld, its release could not be recorded: {e}"
             ))));

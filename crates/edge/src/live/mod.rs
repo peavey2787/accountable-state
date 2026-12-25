@@ -8,7 +8,9 @@ pub mod resume;
 pub mod stream;
 pub mod timeline;
 pub use auditor::{Answers, AuditEvent, AuditStats, Auditor, NoAnswers};
-pub use msg::{Close, CloseAck, Dest, Opening, Outgoing, PipeError, PipeMsg, Signed, SignedSeal};
+pub use msg::{
+    Close, CloseAck, Dest, Opening, Outgoing, PipeError, PipeMsg, Signed, SignedEpoch, SignedSeal,
+};
 pub use pipeline::{
     OwnInputs, PeerEvent, PipeEvent, Pipeline, PipelineConfig, SealError, SealPolicy, Suspicion,
     SuspicionKind, Violation, ViolationKind,

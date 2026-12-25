@@ -84,6 +84,14 @@ adopts the highest-ranked reported set. A node that completed an epoch naturally
 coordinator closing it over fewer batches therefore cannot fork it ([42](42-REMAINING-GAPS.md)
 gap 6a, `spec/CloseVote.tla`).
 
+The signed set is durable too: before a node's checkpoint leaves, the release hook records the
+batch set behind it (`.signed-epoch`), and a restarted process signs that epoch again from the
+same set and reports it to the vote (`Pipeline::restore_signed_epoch`). Without it, a process that
+crashed after signing promised afresh and signed the close's smaller set as well, two checkpoints
+for one epoch: the crash soak saw honest players accused of equivocation that way, and epochs
+stalled when the two sets split the signatures
+(`a_process_that_crashed_after_signing_signs_the_same_set_again_and_reports_it`).
+
 ## Other gates
 Miri, ThreadSanitizer and the other concurrency and memory-safety gates, and where each runs, are
 listed in [45](45-RELEASE-AND-OPERATIONS.md). No run crosses real separated networks

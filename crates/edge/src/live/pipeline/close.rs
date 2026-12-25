@@ -16,12 +16,14 @@
 //!    proposal itself.
 //!
 //! The promise is recorded durably before the answer leaves (see `accountable-state`'s release
-//! hook), so a restarted process keeps it. When the coordinator's own answer already blocks every
-//! other set (unanimity), it closes at once.
+//! hook), so a restarted process keeps it. So is the set behind each checkpoint this node signs: a
+//! restarted process signs that epoch again from the same set and reports it, where one that
+//! forgot it would promise anew and could sign a second set. When the coordinator's own answer
+//! already blocks every other set (unanimity), it closes at once.
 use super::collect::held_inputs;
 use super::config::{PipeEvent, Suspicion, SuspicionKind};
 use super::{Pipeline, Stage};
-use crate::live::msg::{Close, CloseAck, Outgoing, PipeMsg, Signed};
+use crate::live::msg::{Close, CloseAck, Outgoing, PipeMsg, Signed, SignedEpoch};
 use crate::StateMachine;
 use gv_codec::SignedEventBatch;
 use gv_core::ParticipantId;
@@ -91,6 +93,31 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     /// starting at `epoch_start`: keep that promise.
     pub fn keep_close_promise(&mut self, epoch_start: u64, attempt: u8) {
         self.promise_floor = Some((epoch_start, attempt));
+    }
+    /// An earlier process of this identity signed the checkpoint of `epoch`'s epoch over its set:
+    /// once that epoch comes up, sign the same set again (and report it to a close vote), never
+    /// another.
+    pub fn restore_signed_epoch(&mut self, epoch: SignedEpoch) {
+        self.restorable_epoch = Some(epoch);
+    }
+    /// Sign the restored epoch now if it is the one being collected; forget it once it is past.
+    pub(super) fn restore_signed_due(&mut self) {
+        let ws = self.ws();
+        let collecting = matches!(self.stage, Stage::Collect);
+        let Some(epoch) = self
+            .restorable_epoch
+            .take_if(|e| collecting && e.epoch_start() <= ws)
+        else {
+            return;
+        };
+        // An epoch already behind the verified tick was certified without this set.
+        if epoch.epoch_start() < ws {
+            return;
+        }
+        if let Some(inputs) = self.admit_set(&epoch.set) {
+            let close = epoch.closed.then_some(epoch.set);
+            self.begin_epoch(inputs, epoch.sealed, close, self.clock);
+        }
     }
 
     fn close_attempt(&self, now: u64) -> Option<u8> {
@@ -255,7 +282,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
                 Signed::Nothing
             }
             // Sealed batches travel only as reveals: a sealed epoch never closes this way.
-            Stage::Certify(c) if !c.is_sealed() => c.signed_set(),
+            Stage::Certify(c) if !c.is_sealed() => c.signed_epoch().into_signed(),
             Stage::Certify(_) => return,
         };
         self.enqueue(Outgoing::to(
@@ -299,10 +326,17 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     /// Admit exactly the coordinator's batch set. Every batch is its author's own signed
     /// statement, so a coordinator can only choose which submitters are present.
     fn adopt_close(&mut self, close: &Close, now: u64) -> bool {
-        let Some(inputs) = self.close_inputs(close) else {
+        let Some(inputs) = self.admit_set(close) else {
             return false;
         };
-        for b in close
+        self.begin_epoch(inputs, false, Some(close.clone()), now);
+        true
+    }
+    /// The epoch's inputs from exactly the batches of `set`, which replace whatever this node
+    /// collected; the application learns any of them it has not seen.
+    fn admit_set(&mut self, set: &Close) -> Option<Vec<Option<SignedEventBatch>>> {
+        let inputs = self.close_inputs(set)?;
+        for b in set
             .batches
             .iter()
             .filter(|b| b.record.participant != self.me)
@@ -315,17 +349,13 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             {
                 self.events.push_back(PipeEvent::RemoteInputs {
                     participant: b.record.participant,
-                    from_tick: close.epoch_start,
+                    from_tick: set.epoch_start,
                     inputs: held_inputs(b),
                 });
             }
         }
         self.collect.reset_epoch();
-        self.begin_epoch(inputs, false, now);
-        if let Stage::Certify(c) = &mut self.stage {
-            c.set_close(close.clone());
-        }
-        true
+        Some(inputs)
     }
     fn close_inputs(&mut self, close: &Close) -> Option<Vec<Option<SignedEventBatch>>> {
         let slots = self.submitter_slots();

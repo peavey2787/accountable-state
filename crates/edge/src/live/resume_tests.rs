@@ -1,11 +1,12 @@
 //! Reconnection on the in-process network: a peer that was away proves itself and catches up
 //! from certified epochs; replayed, forged and duplicate claims are refused.
-use super::msg::{Dest, PipeMsg};
+use super::msg::{Dest, PipeMsg, SignedEpoch};
 use super::netsim::{busy, config, net_with, Net, MATCH};
 use super::pipeline::{PeerEvent, PipeEvent, PipelineConfig};
 use super::resume::{ResumeMsg, SignedProof};
 use super::Pipeline;
 use crate::fixtures::Cast;
+use crate::testkit::GridRules;
 use crate::CertifiedEpoch;
 use gv_core::Certification;
 
@@ -25,8 +26,8 @@ fn trio() -> Net {
     )
 }
 
-/// Peer `i` restarts as a new process from an archive of everything peer `from` certified.
-fn restart_from(n: &mut Net, i: usize, from: usize) {
+/// A new process for peer `i` from an archive of everything peer `from` certified.
+fn archived(n: &Net, i: usize, from: usize) -> Pipeline<GridRules> {
     let mut replica = n.cast.replica().live();
     for e in n.peers[from].pipe.replica().accepted() {
         let cert = CertifiedEpoch::from_accepted(e, &n.cast.session).expect("certified");
@@ -34,6 +35,19 @@ fn restart_from(n: &mut Net, i: usize, from: usize) {
     }
     let mut pipe = Pipeline::new(n.cast.keys[i].clone(), replica, trio_config()).expect("pipeline");
     pipe.auditor_mut().use_ephemeral_store_for_tests();
+    pipe
+}
+
+/// Peer `i` restarts as a new process from an archive of everything peer `from` certified.
+fn restart_from(n: &mut Net, i: usize, from: usize) {
+    n.peers[i].pipe = archived(n, i, from);
+}
+
+/// Peer `i`'s process dies and a new one starts from its own storage: the epochs it certified
+/// and its write-ahead audit log (held in memory by the test store, so it is handed over).
+fn crash(n: &mut Net, i: usize) {
+    let mut pipe = archived(n, i, i);
+    std::mem::swap(pipe.auditor_mut(), n.peers[i].pipe.auditor_mut());
     n.peers[i].pipe = pipe;
 }
 
@@ -311,4 +325,77 @@ fn challenge_nonce(n: &mut Net, i: usize) -> [u8; 16] {
         })
         .last()
         .expect("a challenge was sent")
+}
+
+#[test]
+fn a_process_that_crashed_after_signing_signs_the_same_set_again_and_reports_it() {
+    // Peer 2's batch for the epoch at 40 reaches only peer 0, then peer 2 dies. Peer 0 signs the
+    // full set and crashes before the epoch certifies; peer 1 still lacks peer 2's batch. A new
+    // process that forgot the set would promise to a close and sign one without peer 2: a second
+    // checkpoint for the epoch, which peer 1 proves as equivocation. Restored from the record its
+    // host keeps, it signs the full set again and reports it, so the close carries that set.
+    let mut n = trio();
+    n.drop = Box::new(|from, _, o| {
+        from == 2
+            && match &o.msg {
+                PipeMsg::Batch(b) => b.record.start_tick >= 40,
+                PipeMsg::Checkpoint(c) => c.claim.epoch_start >= 40,
+                _ => false,
+            }
+    });
+    let batch_of_2 = |n: &Net| {
+        n.peers[2].sent.iter().find_map(|(_, o)| match &o.msg {
+            PipeMsg::Batch(b) if b.record.start_tick == 40 => Some(o.msg.clone()),
+            _ => None,
+        })
+    };
+    while batch_of_2(&n).is_none() {
+        n.run(1);
+    }
+    n.offline[2] = true;
+    n.inject(0, 2, batch_of_2(&n).expect("peer 2 signed its batch"));
+    let checkpoint_of_0 = |n: &Net| {
+        n.peers[0]
+            .sent
+            .iter()
+            .any(|(_, o)| matches!(&o.msg, PipeMsg::Checkpoint(c) if c.claim.epoch_start == 40))
+    };
+    while !checkpoint_of_0(&n) {
+        n.run(1);
+    }
+    n.run(5);
+    assert_eq!(
+        n.peers[1].pipe.verified_tick(),
+        40,
+        "peer 1 cannot certify it"
+    );
+    // The record as the host stores it and reads it back.
+    let stored = n.peers[0]
+        .pipe
+        .signed_epoch()
+        .expect("peer 0 signed")
+        .encode();
+    let record = SignedEpoch::decode(&stored.expect("encodes")).expect("decodes");
+    assert_eq!(record.epoch_start(), 40);
+    crash(&mut n, 0);
+    n.peers[0].pipe.restore_signed_epoch(record);
+    reconnect(&mut n, 0);
+    n.run(600);
+    for i in 0..2 {
+        assert!(
+            n.violations(i).is_empty(),
+            "peer {i}: {:?}",
+            n.violations(i)
+        );
+        assert!(
+            n.peers[i].pipe.verified_tick() >= 300,
+            "peer {i} stalled at {}",
+            n.peers[i].pipe.verified_tick()
+        );
+    }
+    assert!(
+        n.finalized(1).contains(&(40, 60, false)),
+        "the full set certified: {:?}",
+        n.finalized(1)
+    );
 }

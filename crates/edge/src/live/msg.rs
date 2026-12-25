@@ -204,6 +204,55 @@ impl CloseAck {
     }
 }
 
+/// The batch set behind a checkpoint this node signed, and where that set came from. An honest
+/// node never signs two checkpoints for one epoch, not even across a crash: the host records the
+/// newest one durably before that checkpoint leaves ([`Pipeline::signed_epoch`]), and a restarted
+/// process signs the epoch again from exactly this set and reports it to a close vote
+/// ([`Pipeline::restore_signed_epoch`]).
+///
+/// [`Pipeline::signed_epoch`]: crate::live::Pipeline::signed_epoch
+/// [`Pipeline::restore_signed_epoch`]: crate::live::Pipeline::restore_signed_epoch
+#[derive(Clone, Debug)]
+pub struct SignedEpoch {
+    pub(crate) set: Close,
+    /// The set came from a close (of `set.attempt`) rather than from this node's own collection.
+    pub(crate) closed: bool,
+    pub(crate) sealed: bool,
+}
+impl SignedEpoch {
+    pub fn epoch_start(&self) -> u64 {
+        self.set.epoch_start
+    }
+    /// What this node reports to a close vote for the epoch.
+    pub(crate) fn into_signed(self) -> Signed {
+        if self.closed {
+            Signed::Closed(self.set)
+        } else {
+            Signed::Collected(self.set)
+        }
+    }
+    pub fn encode(&self) -> Result<Vec<u8>, PipeError> {
+        let mut out = vec![u8::from(self.sealed), u8::from(self.closed)];
+        out.extend_from_slice(&self.set.encode()?);
+        Ok(out)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, PipeError> {
+        let flag = |x: u8| match x {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(PipeError::Malformed),
+        };
+        let [sealed, closed, set @ ..] = b else {
+            return Err(PipeError::Malformed);
+        };
+        Ok(Self {
+            set: Close::decode(set)?,
+            closed: flag(*closed)?,
+            sealed: flag(*sealed)?,
+        })
+    }
+}
+
 impl Close {
     fn encode(&self) -> Result<Vec<u8>, PipeError> {
         let mut out = Vec::new();
