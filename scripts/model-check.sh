@@ -4,7 +4,8 @@
 #   ./scripts/model-check.sh --negative   negative configs (TLC MUST find a violation)
 # Needs Java 11+. If `java` is missing, a JRE (PyPI jdk4py wheel, Temurin) and tla2tools.jar
 # v1.7.4 (GitHub release) are downloaded once into .tla-tools/ (git/zip-excluded), or into
-# $TLA_TOOLS when set.
+# $TLA_TOOLS when set. Each config may take $TLC_TIMEOUT seconds (default an hour) on $TLC_WORKERS
+# workers (default one per online CPU).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TOOLS="${TLA_TOOLS:-$PWD/.tla-tools}"; mkdir -p "$TOOLS"
@@ -32,7 +33,7 @@ fi
 run() { # cfg (head_* configs check HeadRegister.tla, close_* CloseVote.tla, the rest Accountability.tla)
   local out="$TOOLS/$1.out" mod=Accountability.tla
   case "$1" in head_*) mod=HeadRegister.tla ;; close_*) mod=CloseVote.tla ;; esac
-  ( cd spec && nice -n 19 timeout "${TLC_TIMEOUT:-3600}" "$JAVA" -Xmx3g -XX:+UseSerialGC -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-2}" -metadir "$TOOLS/states-$1" -config "$1.cfg" "$mod" ) > "$out" 2>&1 || true
+  ( cd spec && nice -n 19 timeout "${TLC_TIMEOUT:-3600}" "$JAVA" -Xmx3g -XX:+UseSerialGC -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-$(getconf _NPROCESSORS_ONLN)}" -metadir "$TOOLS/states-$1" -config "$1.cfg" "$mod" ) > "$out" 2>&1 || true
   echo "== $1: $(grep -E 'Model checking completed|Error:|Invariant .* is violated|Temporal properties were violated|Timeout|exceeded' "$out" | head -2 | tr '\n' ' ')"
   grep -E "states generated|distinct states found" "$out" | tail -1
 }
