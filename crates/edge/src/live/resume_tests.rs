@@ -26,10 +26,17 @@ fn trio() -> Net {
     )
 }
 
-/// A new process for peer `i` from an archive of everything peer `from` certified.
-fn archived(n: &Net, i: usize, from: usize) -> Pipeline<GridRules> {
+/// A new process for peer `i` from an archive of the epochs peer `from` certified that end at or
+/// before `through`.
+fn archived(n: &Net, i: usize, from: usize, through: u64) -> Pipeline<GridRules> {
     let mut replica = n.cast.replica().live();
-    for e in n.peers[from].pipe.replica().accepted() {
+    let saved = n.peers[from]
+        .pipe
+        .replica()
+        .accepted()
+        .iter()
+        .filter(|e| e.checkpoint.epoch_start + u64::from(e.checkpoint.epoch_length) <= through);
+    for e in saved {
         let cert = CertifiedEpoch::from_accepted(e, &n.cast.session).expect("certified");
         replica.apply_certified(&cert).expect("restores");
     }
@@ -40,13 +47,14 @@ fn archived(n: &Net, i: usize, from: usize) -> Pipeline<GridRules> {
 
 /// Peer `i` restarts as a new process from an archive of everything peer `from` certified.
 fn restart_from(n: &mut Net, i: usize, from: usize) {
-    n.peers[i].pipe = archived(n, i, from);
+    n.peers[i].pipe = archived(n, i, from, u64::MAX);
 }
 
-/// Peer `i`'s process dies and a new one starts from its own storage: the epochs it certified
-/// and its write-ahead audit log (held in memory by the test store, so it is handed over).
-fn crash(n: &mut Net, i: usize) {
-    let mut pipe = archived(n, i, i);
+/// Peer `i`'s process dies and a new one starts from its own storage: the epochs it saved (those
+/// ending by `saved_through`) and its write-ahead audit log (held in memory by the test store, so
+/// it is handed over).
+fn crash(n: &mut Net, i: usize, saved_through: u64) {
+    let mut pipe = archived(n, i, i, saved_through);
     std::mem::swap(pipe.auditor_mut(), n.peers[i].pipe.auditor_mut());
     n.peers[i].pipe = pipe;
 }
@@ -327,13 +335,13 @@ fn challenge_nonce(n: &mut Net, i: usize) -> [u8; 16] {
         .expect("a challenge was sent")
 }
 
-#[test]
-fn a_process_that_crashed_after_signing_signs_the_same_set_again_and_reports_it() {
-    // Peer 2's batch for the epoch at 40 reaches only peer 0, then peer 2 dies. Peer 0 signs the
-    // full set and crashes before the epoch certifies; peer 1 still lacks peer 2's batch. A new
-    // process that forgot the set would promise to a close and sign one without peer 2: a second
-    // checkpoint for the epoch, which peer 1 proves as equivocation. Restored from the record its
-    // host keeps, it signs the full set again and reports it, so the close carries that set.
+/// Peer 2's batch for the epoch at 40 reaches only peer 0, then peer 2 dies. Peer 0 signs the full
+/// set and crashes before the epoch certifies, having saved the epochs that end by
+/// `saved_through`; peer 1 still lacks peer 2's batch. A new process that forgot the set would
+/// promise to a close and sign one without peer 2: a second checkpoint for the epoch, which peer 1
+/// proves as equivocation. Restored from the record its host keeps, it signs the full set again
+/// once it reaches the epoch and reports it, so the close carries that set.
+fn crash_after_signing(saved_through: u64) {
     let mut n = trio();
     n.drop = Box::new(|from, _, o| {
         from == 2
@@ -377,7 +385,8 @@ fn a_process_that_crashed_after_signing_signs_the_same_set_again_and_reports_it(
         .encode();
     let record = SignedEpoch::decode(&stored.expect("encodes")).expect("decodes");
     assert_eq!(record.epoch_start(), 40);
-    crash(&mut n, 0);
+    crash(&mut n, 0, saved_through);
+    assert_eq!(n.peers[0].pipe.verified_tick(), saved_through.min(40));
     n.peers[0].pipe.restore_signed_epoch(record);
     reconnect(&mut n, 0);
     n.run(600);
@@ -398,4 +407,14 @@ fn a_process_that_crashed_after_signing_signs_the_same_set_again_and_reports_it(
         "the full set certified: {:?}",
         n.finalized(1)
     );
+}
+
+#[test]
+fn a_process_that_crashed_after_signing_signs_the_same_set_again_and_reports_it() {
+    crash_after_signing(40);
+}
+
+#[test]
+fn a_process_restored_behind_its_signed_epoch_signs_that_set_once_sync_reaches_it() {
+    crash_after_signing(20);
 }
