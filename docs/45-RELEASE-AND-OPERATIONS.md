@@ -30,7 +30,8 @@ package, the SBOM, each platform's provenance, a `git archive` source tarball an
 attests them and creates the GitHub release. Nothing is uploaded from a developer machine.
 
 `cargo audit` (RustSec) runs in both `run-all` scripts. Accepted advisories, each with its reason, are
-listed in `.cargo/audit.toml` (currently RUSTSEC-2026-0620, through `hydra-msg`). The licence of this
+listed in `.cargo/audit.toml` (currently RUSTSEC-2026-0620, through `hydra-msg` and p2p-net's `dtls`;
+its AVX-512 code is built only by a nightly compiler). The licence of this
 workspace and of its Hydra signing dependency is GPL-2.0-or-later ([docs/44](44-LICENSING-AUDIT.md)).
 
 ## Compatibility
