@@ -19,6 +19,8 @@ use gv_edge::{ArchiveBuilder, CertifiedEpoch, CertifiedMatch, CheckpointEvidence
 use gv_replay::StateMachine;
 use gv_sig::SigningKey;
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Fraud packages kept in memory for [`crate::ExportQuery::Fraud`] (they are also on disk).
@@ -68,6 +70,25 @@ fn storage_error(storage: &DurableStorage, suffix: &str, e: impl ToString) -> Op
     OpenError::Storage {
         file: storage.file(suffix).display().to_string(),
         error: e.to_string(),
+    }
+}
+
+/// The certified archive this node saved (at `base`, rewritten every second), so a restart
+/// resumes its own chain and fetches from peers only the epochs since: peers keep just the newest
+/// `sync_history_epochs` in memory. A first start has none. An archive that does not decode
+/// refuses to open, like any damaged durable file; `restore` re-verifies every epoch in one that
+/// does.
+pub(crate) fn saved_archive(storage: &DurableStorage) -> Result<CertifiedMatch, OpenError> {
+    match std::fs::read(storage.base()) {
+        Ok(bytes) => {
+            CertifiedMatch::decode(&bytes).map_err(|e| storage_error(storage, "", format!("{e:?}")))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(CertifiedMatch {
+            epochs: Vec::new(),
+            disputes: Vec::new(),
+            live: true,
+        }),
+        Err(e) => Err(storage_error(storage, "", e)),
     }
 }
 
@@ -236,7 +257,7 @@ impl Persistence {
                 checkpoint,
                 ..
             } => {
-                self.on_finalized(*start, *checkpoint, *disputed, pipe, now, sink);
+                self.on_finalized(*start..*end, *checkpoint, *disputed, pipe, now, sink);
                 return Some(*end);
             }
             PipeEvent::Violation(v) => self.on_violation(v, cx, sink),
@@ -278,7 +299,7 @@ impl Persistence {
 
     fn on_finalized<M: StateMachine + Clone>(
         &mut self,
-        start: u64,
+        ticks: Range<u64>,
         checkpoint: Digest,
         disputed: bool,
         pipe: &mut Pipeline<M>,
@@ -286,21 +307,21 @@ impl Persistence {
         sink: &mut Sink<'_>,
     ) {
         if disputed {
-            self.record_dispute(start, pipe, sink);
+            self.record_dispute(ticks.start, pipe, sink);
             return;
         }
         if due(self.last_checkpoint_event, now, CHECKPOINT_EVENT_EVERY) {
             self.last_checkpoint_event = Some(now);
             self.publish(
                 ExportEvent::Checkpoint {
-                    epoch_start: start,
+                    epoch_start: ticks.start,
                     hash: checkpoint,
                 },
                 sink,
             );
         }
         if self.archive_complete {
-            self.record_certified(pipe, now, sink);
+            self.record_certified(ticks, pipe, now, sink);
         }
     }
 
@@ -330,27 +351,38 @@ impl Persistence {
         }
     }
 
+    /// Archive every epoch the event finalized: one certification, or a run of epochs adopted
+    /// from a peer by catch-up. An epoch that cannot be recorded ends the chain, because an
+    /// archive with a gap in it neither verifies nor restores.
     fn record_certified<M: StateMachine + Clone>(
         &mut self,
+        ticks: Range<u64>,
         pipe: &mut Pipeline<M>,
         now: Instant,
         sink: &mut Sink<'_>,
     ) {
-        let Some(last) = pipe.replica().accepted().last() else {
-            return;
-        };
-        match CertifiedEpoch::from_accepted(last, pipe.session()) {
-            Ok(cert) => {
-                if let Err(e) = self.archive.push(&cert) {
-                    sink.fault(format!("cannot encode receipts: {e:?}"));
-                }
-                self.archive_writes.mark_dirty();
-                pipe.prune_history();
-                if self.archive_writes.due(now) {
-                    self.save_archive(now, sink);
-                }
+        let finalized = pipe
+            .replica()
+            .accepted()
+            .iter()
+            .filter(|e| ticks.contains(&e.checkpoint.epoch_start));
+        for epoch in finalized {
+            let recorded = CertifiedEpoch::from_accepted(epoch, pipe.session())
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|cert| self.archive.push(&cert).map_err(|e| format!("{e:?}")));
+            if let Err(e) = recorded {
+                sink.fault(format!(
+                    "cannot archive the epoch at {}: {e}",
+                    epoch.checkpoint.epoch_start
+                ));
+                self.archive_complete = false;
+                break;
             }
-            Err(e) => sink.fault(format!("cannot certify epoch: {e:?}")),
+        }
+        self.archive_writes.mark_dirty();
+        pipe.prune_history();
+        if self.archive_writes.due(now) {
+            self.save_archive(now, sink);
         }
     }
 

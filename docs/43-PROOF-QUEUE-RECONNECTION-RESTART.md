@@ -51,18 +51,26 @@ sent again unchanged (`Pipeline::restore_own_batch`: same bytes, no new signatur
 ticks they cover are never signed a second time and an epoch needs every submitter's batch. This
 is what lets a match whose every process died in the middle of an epoch certify afterwards.
 
+A restarted node replays the certified archive it saved (rewritten every second) before it rejoins,
+and fetches only the epochs certified since from its peers. Peers keep just the newest
+`sync_history_epochs` (256) in memory, so a node that resynced from genesis could not rejoin a long
+match: the crash soak stalled exactly there, about 256 epochs in
+(`a_restarted_node_resumes_from_the_archive_it_saved`).
+
 The pipeline also enforces the floor in memory (`Pipeline::forbid_signing_below`, seeded from the
 watermark), starts the close timer from the local clock rather than from a tick number (a
 restarted node would otherwise close its epoch alone at once), and drops batches that start
 before the window once an epoch finishes, so a late longer batch is never compared with the next
 window's batch and misread as equivocation.
 
-## Known limitation: close race
-If one node completes an epoch naturally while a coordinator closes the same window over a
-smaller batch set, honest nodes on different local clocks can fork that epoch. Safety holds
-(nothing finalizes without agreement and nobody is convicted), but the epoch stalls until
-resync or restart. Rolling back is unsafe because it would double-sign checkpoints.
+## Closing an epoch
+A close is a numbered vote, not one node's decision: each signer durably promises not to answer
+a lower attempt (`.close-promise`) and reports the set it already signed, and the coordinator
+adopts the highest-ranked reported set. A node that completed an epoch naturally and a
+coordinator closing it over fewer batches therefore cannot fork it ([42](42-REMAINING-GAPS.md)
+gap 6a, `spec/CloseVote.tla`).
 
-## Gates not run in this environment
-Miri and ThreadSanitizer require a nightly toolchain; real WAN testing requires geographically
-separated hosts. Both are tracked as blocked, not passed.
+## Other gates
+Miri, ThreadSanitizer and the other concurrency and memory-safety gates, and where each runs, are
+listed in [45](45-RELEASE-AND-OPERATIONS.md). No run crosses real separated networks
+([42](42-REMAINING-GAPS.md) gap 3).

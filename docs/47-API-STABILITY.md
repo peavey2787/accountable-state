@@ -53,3 +53,8 @@ minority-threshold rosters, which [35](35-ACCOUNTABILITY-GUARANTEES.md) shows co
 * **New durable file.** Each node keeps a `.close-promise` file beside its storage; deleting it
   while keeping the identity can let the node vote against its own promise. Treat it like
   `.signed-through`.
+* **Restarts replay the saved archive.** With `Config::resume` unset, `open` replays the
+  certified archive the node saved at its storage base instead of starting empty (peers keep only
+  recent epochs, so a node that started empty could not rejoin a long match). A file there that
+  does not decode refuses to open with `OpenError::Storage`; storage reused for a different match
+  refuses with `OpenError::Recovery`.

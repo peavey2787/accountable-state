@@ -56,7 +56,8 @@ pub struct Config {
     pub witness_mode: WitnessMode,
     /// What evidence may disclose; stated by the application, never assumed.
     pub disclosure: DisclosurePolicy,
-    /// Certified history to resume from (`GV-CERTIFIED-MATCH/V1`, live engine).
+    /// Certified history to resume from (`GV-CERTIFIED-MATCH/V2`, live engine). `None` resumes
+    /// from the archive this node saved in `storage` (nothing on a first start).
     pub resume: Option<CertifiedMatch>,
     pub storage: DurableStorage,
 }

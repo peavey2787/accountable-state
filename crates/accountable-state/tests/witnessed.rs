@@ -247,13 +247,7 @@ fn a_returning_player_proves_itself_catches_up_and_rejoins_at_the_live_tick() {
     );
     assert_eq!(net.nodes[2].state().certified_tick, 0);
 
-    net.away[2] = false;
-    let ids: Vec<_> = keys().iter().map(SigningKey::id).collect();
-    for j in 0..2 {
-        net.nodes[2].peer_up(ids[j]);
-        net.nodes[j].peer_up(ids[2]);
-    }
-    net.shuttle();
+    rejoin(&mut net, 2);
     let back = net.nodes[2].state();
     assert!(back.certified_tick >= ahead, "{}", back.certified_tick);
     assert!(back.next_submit >= ahead, "rejoined at the live tick");
@@ -263,6 +257,34 @@ fn a_returning_player_proves_itself_catches_up_and_rejoins_at_the_live_tick() {
     net.play(120);
     assert!(net.nodes[2].state().certified_tick > ahead, "and plays on");
     assert_eq!(net.violations(), 0, "an absence convicts nobody");
+}
+
+#[test]
+fn a_player_that_caught_up_archives_every_adopted_epoch_and_restarts_from_them() {
+    // Catch-up adopts several epochs in one step; each must reach the saved archive, which a
+    // restart replays from genesis and refuses if it has a gap.
+    let dir = scratch("caught-up-archive");
+    let mut net = Net::new(&dir);
+    net.shuttle();
+    net.away[2] = true;
+    net.play(300);
+    rejoin(&mut net, 2);
+    net.nodes[2].flush();
+    let certified = net.nodes[2].state().certified_tick;
+    assert!(certified >= 100, "{certified}");
+    drop(net.nodes.remove(2));
+    assert_eq!(open(&dir, 2).state().certified_tick, certified);
+}
+
+/// Bring an absent player back: links up both ways, then everything delivered.
+fn rejoin(net: &mut Net, who: usize) {
+    net.away[who] = false;
+    let ids: Vec<_> = keys().iter().map(SigningKey::id).collect();
+    for j in (0..ids.len()).filter(|&j| j != who) {
+        net.nodes[who].peer_up(ids[j]);
+        net.nodes[j].peer_up(ids[who]);
+    }
+    net.shuttle();
 }
 
 #[test]

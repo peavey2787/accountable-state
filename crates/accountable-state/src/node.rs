@@ -3,7 +3,7 @@ use crate::evidence::{Context, EvidencePackage, ExportQuery};
 use crate::ingress::{Admit, Ingress, IngressLimits};
 use crate::io::{OpenError, Outgoing, Output, Peer, ReceiveError, SubmitError, WitnessOut};
 use crate::own::OwnInputs;
-use crate::persist::{Persistence, Sink};
+use crate::persist::{saved_archive, Persistence, Sink};
 use crate::view::{AuthorizedView, ObserverRole, ViewPolicy};
 use crate::watermark::Watermark;
 use gv_core::{Digest, ParticipantId, Session};
@@ -11,7 +11,6 @@ use gv_edge::export::{export_audit, export_match, DisclosurePolicy, ExportError}
 use gv_edge::feed::SignedEvent;
 use gv_edge::live::{PipeEvent, PipeMsg, Pipeline, SealError};
 use gv_edge::quorum::WitnessSet;
-use gv_edge::CertifiedMatch;
 use gv_replay::{ActionOrdering, StateMachine};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -56,14 +55,14 @@ pub struct AccountableState<M: StateMachine + Clone> {
 }
 
 impl<M: StateMachine + Clone> AccountableState<M> {
-    /// Open (or recover) a node. Fails closed: storage that cannot be opened, a resume archive
-    /// that does not authenticate, or a key outside the roster is an error, never a weaker mode.
+    /// Open (or recover) a node. Fails closed: storage that cannot be opened (a saved archive
+    /// that does not decode included), a resume archive that does not authenticate, or a key
+    /// outside the roster is an error, never a weaker mode.
     pub fn open(machine: M, config: Config) -> Result<Self, OpenError> {
-        let receipts = config.resume.clone().unwrap_or(CertifiedMatch {
-            epochs: Vec::new(),
-            disputes: Vec::new(),
-            live: true,
-        });
+        let receipts = match config.resume.clone() {
+            Some(receipts) => receipts,
+            None => saved_archive(&config.storage)?,
+        };
         if !receipts.live {
             return Err(OpenError::Recovery(
                 "resume needs a live-engine archive".into(),

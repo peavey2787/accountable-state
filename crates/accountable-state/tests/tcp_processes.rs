@@ -12,6 +12,7 @@ use accountable_state::{
 use gv_edge::live::PipeMsg;
 use gv_edge::quorum::{FileCellStore, RegisterWitness};
 use gv_edge::testkit::{GridRules, ACT, LEFT, RIGHT};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ const PLAYERS: usize = 3;
 const WITNESSES: u8 = 4;
 const ALL: u8 = 0xFF;
 const PATIENCE: Duration = Duration::from_secs(90);
+/// Recent faults, peer, suspicion and audit events kept per player for a timeout report.
+const KEPT_NOTES: usize = 12;
 
 const HELLO: u8 = 0;
 const MEMBER: u8 = 1;
@@ -156,6 +159,25 @@ impl Tally {
     }
 }
 
+/// What a player reports so that a stalled run can be explained: everything but play and
+/// finality, shortened.
+fn diagnostic(e: &Event) -> Option<String> {
+    let shown = matches!(
+        e,
+        Event::Fault(_) | Event::Peer(_) | Event::Suspicion(_) | Event::Audit(_)
+    );
+    shown.then(|| format!("{e:?}").chars().take(200).collect())
+}
+
+/// What holds a player back before it signs: the lobby, the anchor check and witness recovery.
+fn gates(node: &AccountableState<GridRules>, linked: bool) -> String {
+    let s = node.state();
+    format!(
+        "gates: linked {linked}, anchor check pending {}, recovery blocked {}",
+        s.anchor_check_pending, s.recovery_blocked
+    )
+}
+
 /// One game tick at 60 Hz.
 const TICK: Duration = Duration::from_millis(16);
 
@@ -168,6 +190,7 @@ fn run_player(role: usize, addr: &str, dir: &Path) {
     let mut tally = Tally::default();
     let (mut last_submit, mut last_status) = (Instant::now(), Instant::now());
     let mut peers_up = 0;
+    let mut shown_gates = String::new();
     loop {
         while let Ok(frame) = frames.try_recv() {
             peers_up += usize::from(frame[0] == PEER_UP);
@@ -175,10 +198,20 @@ fn run_player(role: usize, addr: &str, dir: &Path) {
         }
         // Play starts once everyone is connected, as in a lobby; a rejoiner starts at once.
         let linked = peers_up >= PLAYERS - 1;
+        let now_gates = gates(&node, linked);
+        if now_gates != shown_gates {
+            println!("NOTE {role} {now_gates}");
+            shown_gates = now_gates;
+        }
         while let Some(out) = node.poll(Instant::now()) {
             match out {
                 Output::Send(o) => send_output(&mut stream, o, &ids),
-                Output::Event(e) => tally.note(&e),
+                Output::Event(e) => {
+                    if let Some(note) = diagnostic(&e) {
+                        println!("NOTE {role} {note}");
+                    }
+                    tally.note(&e);
+                }
             }
         }
         if linked && last_submit.elapsed() >= TICK {
@@ -190,10 +223,11 @@ fn run_player(role: usize, addr: &str, dir: &Path) {
             last_status = Instant::now();
             let s = node.state();
             println!(
-                "STATUS {role} {} {} {}",
+                "STATUS {role} {} {} {} {}",
                 s.certified_tick,
                 tally.violations,
-                u8::from(tally.caught_up)
+                u8::from(tally.caught_up),
+                s.next_submit
             );
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -407,13 +441,17 @@ struct Status {
     certified: u64,
     violations: usize,
     caught_up: bool,
+    /// The next tick this player will play.
+    played: u64,
 }
 
 type Statuses = Arc<Mutex<[Status; PLAYERS]>>;
+type Notes = Arc<Mutex<[VecDeque<String>; PLAYERS]>>;
 
 struct Fleet {
     children: Vec<Option<Child>>,
     status: Statuses,
+    notes: Notes,
     addr: String,
     dir: PathBuf,
 }
@@ -444,8 +482,8 @@ impl Fleet {
         }
         let mut child = command.spawn().unwrap();
         let out = child.stdout.take().unwrap();
-        let status = Arc::clone(&self.status);
-        std::thread::spawn(move || watch(out, &status));
+        let (status, notes) = (Arc::clone(&self.status), Arc::clone(&self.notes));
+        std::thread::spawn(move || watch(out, &status, &notes));
         self.children[role] = Some(child);
     }
 
@@ -473,16 +511,28 @@ impl Fleet {
         while !done(self) {
             assert!(
                 started.elapsed() < PATIENCE,
-                "timed out waiting for {what}: certified {:?}",
-                self.status
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|s| s.certified)
-                    .collect::<Vec<_>>()
+                "timed out waiting for {what}: certified {:?}, played {:?}\n{}",
+                self.certified(),
+                (0..PLAYERS)
+                    .map(|r| self.status(r).played)
+                    .collect::<Vec<_>>(),
+                self.recent_notes()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    fn recent_notes(&self) -> String {
+        let notes = self.notes.lock().unwrap();
+        (0..PLAYERS)
+            .map(|r| {
+                format!(
+                    "player {r}:\n  {}",
+                    Vec::from(notes[r].clone()).join("\n  ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -495,23 +545,43 @@ impl Drop for Fleet {
     }
 }
 
-fn watch(out: impl Read, status: &Statuses) {
+fn watch(out: impl Read, status: &Statuses, notes: &Notes) {
     use std::io::{BufRead, BufReader};
     for line in BufReader::new(out).lines().map_while(Result::ok) {
-        let f: Vec<&str> = line.split(' ').collect();
-        if f.len() != 5 || f[0] != "STATUS" {
+        if let Some(note) = line.strip_prefix("NOTE ") {
+            remember(notes, note);
             continue;
         }
-        let (Ok(role), Ok(certified), Ok(violations)) =
-            (f[1].parse::<usize>(), f[2].parse(), f[3].parse())
-        else {
+        let f: Vec<&str> = line.split(' ').collect();
+        if f.len() != 6 || f[0] != "STATUS" {
+            continue;
+        }
+        let (Ok(role), Ok(certified), Ok(violations), Ok(played)) = (
+            f[1].parse::<usize>(),
+            f[2].parse(),
+            f[3].parse(),
+            f[5].parse(),
+        ) else {
             continue;
         };
         status.lock().unwrap()[role] = Status {
             certified,
             violations,
             caught_up: f[4] == "1",
+            played,
         };
+    }
+}
+
+fn remember(notes: &Notes, note: &str) {
+    let Some((Ok(role), text)) = note.split_once(' ').map(|(r, t)| (r.parse::<usize>(), t)) else {
+        return;
+    };
+    if let Some(kept) = notes.lock().unwrap().get_mut(role) {
+        if kept.len() == KEPT_NOTES {
+            kept.pop_front();
+        }
+        kept.push_back(text.to_owned());
     }
 }
 
@@ -526,6 +596,7 @@ fn fleet(dir: &Path, impairment: Impairment) -> Fleet {
     Fleet {
         children: (0..PLAYERS).map(|_| None).collect(),
         status: Arc::default(),
+        notes: Arc::default(),
         addr: start_hub(dir, impairment),
         dir: dir.to_path_buf(),
     }

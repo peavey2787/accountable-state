@@ -14,7 +14,11 @@
   are answered synchronously on receipt, so no range needs to stay pinned between messages;
   a `LogSegment` request for an already-pruned range gets no answer (never a fabricated
   one), so the challenger ends at SUSPECTED / UNAVAILABLE, not at a proof.
-* `Config::resume` replays the certified-epoch archive from canonical genesis.
+* On open the node replays a certified-epoch archive from canonical genesis: `Config::resume` if
+  given, otherwise the archive it saved itself (`<artifact>`, rewritten every second). It then
+  fetches only the epochs certified since from its peers, which keep the newest
+  `sync_history_epochs` (256 by default) in memory. A saved archive that does not decode refuses
+  to open.
 
 ## Performance
 

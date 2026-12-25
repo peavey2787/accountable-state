@@ -196,6 +196,36 @@ fn open_fails_closed_when_storage_is_unavailable() {
 }
 
 #[test]
+fn a_restarted_node_resumes_from_the_archive_it_saved() {
+    // Peers keep only recent epochs to bring a returning node up to date, so a restart must not
+    // depend on them for the whole chain: the node replays its own saved archive.
+    let dir = scratch("restart");
+    let mut nodes = open_all(&GridRules, &dir);
+    play(&mut nodes, 200, None);
+    for n in &mut nodes {
+        n.flush();
+    }
+    let certified = nodes[0].state().certified_tick;
+    let state = nodes[0].state().state.to_vec();
+    assert!(certified >= 100, "{certified}");
+    drop(nodes.remove(0));
+    let key = keys()[0].clone();
+    let storage = DurableStorage::at(dir.join(hex(&key.id()[..4])));
+    let reopened = AccountableState::open(GridRules, config(key, storage)).unwrap();
+    assert_eq!(reopened.state().certified_tick, certified);
+    assert_eq!(reopened.state().state, state);
+}
+
+#[test]
+fn a_damaged_saved_archive_refuses_to_open() {
+    let dir = scratch("damaged-archive");
+    let storage = DurableStorage::at(dir.join("node"));
+    std::fs::write(storage.base(), b"not an archive").unwrap();
+    let opened = AccountableState::open(GridRules, config(keys()[0].clone(), storage));
+    assert!(matches!(opened, Err(OpenError::Storage { file, .. }) if file.ends_with("node")));
+}
+
+#[test]
 fn a_key_outside_the_roster_is_refused() {
     let dir = scratch("roster");
     let stranger = SigningKey::from_seed([77; 32]);

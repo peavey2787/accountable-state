@@ -55,7 +55,8 @@ pub enum OpenError {
     /// The signing key is not a roster member that signs checkpoints, or the pipeline
     /// configuration is outside the protocol limits.
     NotInRoster,
-    /// The resume archive does not authenticate against this match, roster and ruleset.
+    /// The resume archive (given, or saved in storage) does not authenticate against this match,
+    /// roster and ruleset.
     Recovery(String),
     /// Durable storage could not be opened. Accountable operation never falls back to memory.
     Storage { file: String, error: String },
