@@ -6,7 +6,7 @@
 //! also sign the (identical-prefix) shorter batch. Nobody signs a longer end after a shorter one,
 //! so an end that every submitter signed is never undercut by a later proposal.
 use super::close::CloseRound;
-use super::config::{OwnInputs, PipeEvent, Violation, ViolationKind};
+use super::config::{OwnInputs, PipeEvent};
 use super::{Pipeline, Stage};
 use crate::live::msg::{Outgoing, PipeMsg};
 use crate::StateMachine;
@@ -324,11 +324,9 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             return;
         }
         let end = end_of(&b);
-        if let Some(existing) = self.collect.get(slot, end) {
-            if existing.record != b.record {
-                let pair = [existing.clone(), b];
-                self.flag_batch_equivocation(&pair, ws);
-            }
+        // A second, different batch for the same range was already judged by the auditor
+        // above: a proof if their inputs disagree, nothing if they do not.
+        if self.collect.get(slot, end).is_some() {
             return;
         }
         self.events.push_back(PipeEvent::RemoteInputs {
@@ -342,21 +340,6 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             self.answer_proposal(end, now, own);
             self.try_complete(now);
         }
-    }
-    fn flag_batch_equivocation(&mut self, pair: &[SignedEventBatch; 2], tick: u64) {
-        let mut evidence = Vec::new();
-        for x in pair {
-            if let Ok(bytes) = x.encode() {
-                evidence.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                evidence.extend_from_slice(&bytes);
-            }
-        }
-        self.events.push_back(PipeEvent::Violation(Violation {
-            kind: ViolationKind::Equivocation,
-            accused: pair[0].record.participant,
-            tick,
-            evidence,
-        }));
     }
     /// Never sign across the start of a sealed window: answer with the identical-prefix batch
     /// that stops at it.

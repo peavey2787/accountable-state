@@ -22,6 +22,7 @@ pub use config::{
 
 use super::auditor::{AuditEvent, Auditor};
 use super::msg::{Outgoing, PipeMsg};
+use crate::audit::Evidence;
 use crate::{MatchReplica, SignedCheckpoint, StateMachine};
 use answers::ReplicaAnswers;
 use certify::Stage;
@@ -221,10 +222,14 @@ impl<R: StateMachine + Clone> Pipeline<R> {
                 accused, evidence, ..
             } = &e
             {
+                let (kind, tick) = Evidence::decode(evidence)
+                    .map_or((ViolationKind::LogEquivocation, self.ws()), |proof| {
+                        equivocation(&proof, self.ws())
+                    });
                 self.events.push_back(PipeEvent::Violation(Violation {
-                    kind: ViolationKind::LogEquivocation,
+                    kind,
                     accused: *accused,
-                    tick: self.replica.next_tick(),
+                    tick,
                     evidence: evidence.clone(),
                 }));
             }
@@ -283,5 +288,23 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             }
         }
         self.tick(now, own);
+    }
+}
+
+/// What a proof of equivocation shows, and the tick it is reported at. Two input batches that
+/// disagree are an input equivocation at the first tick they disagree on; contradicting heads,
+/// forked histories and conflicting checkpoints are a forked history, reported at the window
+/// being played when it was proven.
+fn equivocation(proof: &Evidence, now: u64) -> (ViolationKind, u64) {
+    match proof {
+        Evidence::ConflictingBatches(a, b) => {
+            let tick = a.record.first_disagreement(&b.record).ok().flatten();
+            (
+                ViolationKind::Equivocation,
+                tick.unwrap_or(a.record.start_tick),
+            )
+        }
+        Evidence::Certified { inner, .. } => equivocation(inner, now),
+        _ => (ViolationKind::LogEquivocation, now),
     }
 }

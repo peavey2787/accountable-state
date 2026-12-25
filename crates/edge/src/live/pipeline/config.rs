@@ -73,7 +73,7 @@ pub enum ViolationKind {
     FalseCheckpoint,
     /// A signed input the ruleset rejects (neutralized in replay).
     IllegalInput,
-    /// Two different signed batches for the same epoch range.
+    /// Two signed input batches from one participant that disagree on a tick they both cover.
     Equivocation,
     /// Contradictory signed log heads or checkpoints (forked history).
     LogEquivocation,

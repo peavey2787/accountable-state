@@ -607,6 +607,47 @@ fn a_dishonest_peer_showing_two_histories_is_proven_offline() {
 }
 
 #[test]
+fn two_batches_that_disagree_are_one_input_equivocation_at_the_first_tick_they_differ() {
+    // Peer 2 is away, so the window stays open and peer 1's batch for it is still being
+    // collected when a second batch of peer 1's for the same ticks arrives.
+    let mut n = net(busy_trio(), config(), 2);
+    n.run(60);
+    n.offline[2] = true;
+    n.run(60);
+    let ws = n.peers[0].pipe.verified_tick();
+    let cheat = ids(&n)[1];
+    let sent = n.peers[1].sent.iter().find_map(|(_, o)| match &o.msg {
+        PipeMsg::Batch(b) if b.record.start_tick == ws => Some(b.clone()),
+        _ => None,
+    });
+    let sent = sent.expect("peer 1 signed a batch for the open window");
+    let mut record = sent.record.clone();
+    let gv_codec::EventBody::Held { initial, .. } = &mut record.body else {
+        panic!("held inputs")
+    };
+    initial[0] ^= 1;
+    let twin = gv_codec::SignedEventBatch::sign(record, &n.cast.keys[1]).unwrap();
+    n.inject(0, 1, PipeMsg::Batch(twin));
+    n.run(5);
+    let found = n.violations(0);
+    assert_eq!(found.len(), 1, "one proof, reported once: {found:?}");
+    let v = found[0];
+    assert_eq!(
+        (v.kind, v.accused, v.tick),
+        (ViolationKind::Equivocation, cheat, ws)
+    );
+    let proof = crate::audit::Evidence::decode(&v.evidence).unwrap();
+    assert!(matches!(
+        proof,
+        crate::audit::Evidence::ConflictingBatches(..)
+    ));
+    assert_eq!(
+        proof.verify().unwrap(),
+        crate::audit::Proof::Equivocation(cheat)
+    );
+}
+
+#[test]
 fn withholding_is_only_suspicion_and_a_late_answer_clears_it() {
     let mut n = net(busy_trio(), config(), 2);
     n.run(100);
