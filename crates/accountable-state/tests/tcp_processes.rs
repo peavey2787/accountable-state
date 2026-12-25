@@ -6,9 +6,10 @@
 use accountable_state::identity::SigningKey;
 use accountable_state::session::{Certification, Ordering, Roster, Session};
 use accountable_state::{
-    AccountableState, Config, Dest, DisclosurePolicy, DurableStorage, Event, Outgoing, Output,
-    Peer, PeerEvent, PipelineConfig, WitnessMode, WitnessOut,
+    AccountableState, AuditEvent, Config, Dest, DisclosurePolicy, DurableStorage, Event, Outgoing,
+    Output, Peer, PeerEvent, PipelineConfig, WitnessMode, WitnessOut,
 };
+use gv_edge::audit::Evidence;
 use gv_edge::live::PipeMsg;
 use gv_edge::quorum::{FileCellStore, RegisterWitness};
 use gv_edge::testkit::{GridRules, ACT, LEFT, RIGHT};
@@ -159,14 +160,50 @@ impl Tally {
     }
 }
 
-/// What a player reports so that a stalled run can be explained: everything but play and
-/// finality, shortened.
-fn diagnostic(e: &Event) -> Option<String> {
-    let shown = matches!(
-        e,
-        Event::Fault(_) | Event::Peer(_) | Event::Suspicion(_) | Event::Audit(_)
-    );
-    shown.then(|| format!("{e:?}").chars().take(200).collect())
+/// What a player reports so that a stalled run or an accusation can be explained: everything but
+/// play, finality and the periodic audit snapshot (which would crowd out the rest), shortened.
+fn diagnostic(e: &Event, ids: &[[u8; 32]]) -> Option<String> {
+    let text = match e {
+        Event::Violation(v) => format!(
+            "Violation {:?} by player {:?} at tick {}",
+            v.kind,
+            ids.iter().position(|id| *id == v.accused),
+            v.tick
+        ),
+        Event::Audit(AuditEvent::Snapshot(_)) => return None,
+        Event::Audit(AuditEvent::ProvenEquivocation { evidence, .. }) => {
+            match Evidence::decode(evidence) {
+                Ok(proof) => format!("ProvenEquivocation: {}", conflict(&proof)),
+                Err(err) => format!("ProvenEquivocation with undecodable evidence: {err:?}"),
+            }
+        }
+        Event::Fault(_) | Event::Peer(_) | Event::Suspicion(_) | Event::Audit(_) => {
+            format!("{e:?}")
+        }
+        _ => return None,
+    };
+    Some(text.chars().take(200).collect())
+}
+
+/// Which two signed statements a proof of equivocation shows to conflict.
+fn conflict(proof: &Evidence) -> String {
+    match proof {
+        Evidence::ConflictingAuthenticators(a, b) => {
+            format!("two heads at seq {} and {}", a.seq, b.seq)
+        }
+        Evidence::Fork { earlier, later, .. } => {
+            format!(
+                "head {} not in the chain of head {}",
+                earlier.seq, later.seq
+            )
+        }
+        Evidence::ConflictingBatches(a, b) => format!(
+            "batches from tick {} for {} ticks and from tick {} for {} ticks",
+            a.record.start_tick, a.record.tick_count, b.record.start_tick, b.record.tick_count
+        ),
+        Evidence::ConflictingCheckpoints(..) => "two checkpoints for one slot".into(),
+        Evidence::Certified { inner, .. } => format!("certified {}", conflict(inner)),
+    }
 }
 
 /// What holds a player back before it signs: the lobby, the anchor check and witness recovery.
@@ -207,7 +244,7 @@ fn run_player(role: usize, addr: &str, dir: &Path) {
             match out {
                 Output::Send(o) => send_output(&mut stream, o, &ids),
                 Output::Event(e) => {
-                    if let Some(note) = diagnostic(&e) {
+                    if let Some(note) = diagnostic(&e, &ids) {
                         println!("NOTE {role} {note}");
                     }
                     tally.note(&e);
@@ -604,7 +641,12 @@ fn fleet(dir: &Path, impairment: Impairment) -> Fleet {
 
 fn assert_nobody_was_accused(fleet: &Fleet) {
     for r in 0..PLAYERS {
-        assert_eq!(fleet.status(r).violations, 0, "player {r} saw a violation");
+        assert_eq!(
+            fleet.status(r).violations,
+            0,
+            "player {r} saw a violation\n{}",
+            fleet.recent_notes()
+        );
     }
 }
 
