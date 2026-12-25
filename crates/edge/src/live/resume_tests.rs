@@ -169,6 +169,37 @@ fn a_lost_challenge_or_proof_is_asked_again_and_the_peer_still_catches_up() {
 }
 
 #[test]
+fn a_proof_slower_than_the_challenge_repeat_still_proves_the_peer() {
+    // Under load a proof can arrive after the challenge was repeated. If every repeat carried a
+    // new nonce, each proof would answer a replaced one and the peer would never be proven.
+    let mut n = trio();
+    n.run(40);
+    let ids: Vec<_> = n.cast.keys.iter().map(gv_sig::SigningKey::id).collect();
+    n.peers[0].pipe.peer_up(ids[1]);
+    let asked = challenge_nonce(&mut n, 0);
+    n.drop = Box::new(|_, _, o| matches!(o.msg, PipeMsg::Resume(_)));
+    let before = n.peers[0].sent.len();
+    n.run(45);
+    let repeats: Vec<_> = n.peers[0].sent[before..]
+        .iter()
+        .filter_map(|(_, o)| match o.msg {
+            PipeMsg::Resume(ResumeMsg::Challenge { nonce }) if o.to == Dest::Peer(ids[1]) => {
+                Some(nonce)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(repeats.len() >= 2, "the challenge was repeated");
+    assert!(
+        repeats.iter().all(|r| *r == asked),
+        "repeats keep the nonce"
+    );
+    let late = SignedProof::sign(MATCH, 1, [1; 16], 0, asked, &n.cast.keys[1]);
+    n.inject(0, 1, PipeMsg::Resume(ResumeMsg::Proof(late)));
+    assert!(n.peers[0].pipe.is_proven(&ids[1]), "the late proof counts");
+}
+
+#[test]
 fn an_unsolicited_or_replayed_proof_is_ignored() {
     let mut n = trio();
     n.run(40);

@@ -74,20 +74,22 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     }
 
     /// A challenge or its proof can be lost like any message, and a peer that never proves
-    /// itself is never synced with: challenge again, with a fresh nonce, until it answers.
+    /// itself is never synced with: send the same challenge again until it is answered. The
+    /// nonce is kept, because a proof can take longer than the repeat interval to arrive, and
+    /// a proof of a nonce that had been replaced would never count.
     pub(super) fn repeat_challenges(&mut self, now: u64) {
         let due: Vec<_> = self
             .resume
             .challenged
-            .keys()
-            .filter(|p| {
+            .iter()
+            .filter(|(p, _)| {
                 let at = *self.resume.challenged_at.entry(**p).or_insert(now);
                 now >= at + RESYNC_EVERY_TICKS
             })
-            .copied()
+            .map(|(p, n)| (*p, *n))
             .collect();
-        for peer in due {
-            self.peer_up(peer);
+        for (peer, nonce) in due {
+            self.send(peer, ResumeMsg::Challenge { nonce });
             self.resume.challenged_at.insert(peer, now);
         }
     }

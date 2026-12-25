@@ -64,6 +64,13 @@ with the group, so a rule that reported `CaughtUp` only after fetching epochs le
 forever; the soak timed out on exactly that
 (`a_process_restarted_at_the_head_still_reports_that_it_caught_up`).
 
+A peer is served and believed only after it proves key possession by signing the nonce of a
+challenge. A lost challenge or proof is covered by sending the challenge again every 20 ticks, with
+the same nonce until it is answered. On a loaded machine a proof can take longer than that to
+arrive, and a repeat that replaced the nonce made every proof answer a stale one: the peer was never
+proven, never served epochs and never reported `CaughtUp`, which the soak hit on runs pinned to two cores
+(`a_proof_slower_than_the_challenge_repeat_still_proves_the_peer`).
+
 The pipeline also enforces the floor in memory (`Pipeline::forbid_signing_below`, seeded from the
 watermark), starts the close timer from the local clock rather than from a tick number (a
 restarted node would otherwise close its epoch alone at once), and drops batches that start
