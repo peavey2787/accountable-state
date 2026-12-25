@@ -5,7 +5,8 @@
 # Needs Java 11+. If `java` is missing, a JRE (PyPI jdk4py wheel, Temurin) and tla2tools.jar
 # v1.7.4 (GitHub release) are downloaded once into .tla-tools/ (git/zip-excluded), or into
 # $TLA_TOOLS when set. Each config may take $TLC_TIMEOUT seconds (default an hour) on $TLC_WORKERS
-# workers (default one per online CPU).
+# workers (default one per online CPU). MODEL_SHARD=k/n checks only every n-th positive config,
+# starting with the k-th, so CI can spread them over parallel jobs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TOOLS="${TLA_TOOLS:-$PWD/.tla-tools}"; mkdir -p "$TOOLS"
@@ -53,9 +54,13 @@ if [ "${1:-}" = --negative ]; then
   echo "negative models fail as expected (the safeguards are necessary in the model)"
   exit 0
 fi
+shard="${MODEL_SHARD:-1/1}"; k="${shard%/*}"; n="${shard#*/}"
+i=0
 for c in ${MODEL_CONFIGS:-n2 n3 n2_live head_register close_n3 close_n4}; do
+  i=$((i + 1))
+  [ $(((i - 1) % n + 1)) -eq "$k" ] || continue
   run "$c"
   grep -q "Model checking completed. No error has been found" "$TOOLS/$c.out" \
     || { echo "FAIL: $c" >&2; tail -n 30 "$TOOLS/$c.out" >&2; exit 1; }
 done
-echo "PASS: all bounded models checked with no error"
+echo "PASS: bounded models (shard $shard) checked with no error"
