@@ -30,15 +30,16 @@ jobs:
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
       - name: Two independent builds are byte-identical
         run: node scripts/repro-check.mjs
+      # Built under target/ (ignored by git): the evidence describes a clean checkout of the tag.
       - name: Build the packages
-        run: node scripts/package-release.mjs --out dist
+        run: node scripts/package-release.mjs --out target/release-dist
       - name: Provenance, SBOM, checksums and artifact scan
         shell: bash
-        run: node scripts/release-manifest.mjs --out dist/evidence-${{ matrix.os }} dist/*.tar
+        run: node scripts/release-manifest.mjs --out target/release-dist/evidence-${{ matrix.os }} target/release-dist/*.tar
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os }}
-          path: dist/
+          path: target/release-dist/
           if-no-files-found: error
   publish:
     needs: package
