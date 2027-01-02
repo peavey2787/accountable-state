@@ -14,10 +14,9 @@ Owner decision (applied): every repository is GPL-2.0-or-later. This workspace's
 Findings
 - The earlier MIT label on dependents of `gv-sig` is gone, so declared and effective licenses agree.
 - Advisories: one accepted vulnerability, RUSTSEC-2026-0620 (see `.cargo/audit.toml` and doc 45),
-  and three informational "unmaintained" notices that report no vulnerability: `bincode` 1.3.3
+  and two informational "unmaintained" notices that report no vulnerability: `bincode` 1.3.3
   (RUSTSEC-2025-0141) and the proc-macro `paste` 1.0.15 (RUSTSEC-2024-0436), both through zk-sdk's
-  Spartan-WHIR prover, and `pin-utils` 0.1.1 (RUSTSEC-2026-0441), through p2p-net's WebRTC stack
-  (`nix` 0.26). No locked version is yanked or flagged unsound.
+  Spartan-WHIR prover. No locked version is yanked or flagged unsound.
 - `p2p-net` (a git dependency) must also be GPL-2.0-or-later before binaries are redistributed; its
   Cargo.toml and LICENSE are updated in that repository.
 - BUSL-1.1 components (if any are added downstream) must be listed here before release; none are
