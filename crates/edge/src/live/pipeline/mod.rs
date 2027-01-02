@@ -8,6 +8,7 @@
 //! and only for sealed windows, where one participant really does hold secret information the
 //! others must not see yet (`sealed`).
 mod answers;
+mod attempts;
 mod certify;
 mod close;
 mod collect;
@@ -21,23 +22,24 @@ pub use config::{
 };
 
 use super::auditor::{AuditEvent, Auditor};
+use super::gate::Cover;
 use super::msg::{Outgoing, PipeMsg, SignedEpoch};
 use crate::audit::Evidence;
 use crate::{MatchReplica, SignedCheckpoint, StateMachine};
 use answers::ReplicaAnswers;
 use certify::Stage;
 use collect::Collect;
+use gv_codec::SignedEventBatch;
 use gv_core::{MatchId, ParticipantId, Session};
 use gv_sig::SigningKey;
 use sealed::Sealed;
 use std::collections::VecDeque;
 
-/// An outbound message and what must be committed before it may leave: a witness quorum must
-/// hold a head covering log position `seq` at tick `tick` (see [`Auditor::enable_witness_quorum`]).
+/// An outbound message and what a head held by a witness quorum must cover before it may leave
+/// (see [`Auditor::enable_witness_quorum`]).
 struct Stamped {
     out: Outgoing,
-    tick: u64,
-    seq: u64,
+    needs: Cover,
 }
 
 pub struct Pipeline<R: StateMachine + Clone> {
@@ -53,6 +55,7 @@ pub struct Pipeline<R: StateMachine + Clone> {
     cheat_pending: bool,
     sealed: Sealed,
     outbox: VecDeque<Stamped>,
+    /// The latest tick this node is known to have reached.
     clock: u64,
     events: VecDeque<PipeEvent>,
     reported_inputs: Vec<(u64, ParticipantId)>,
@@ -62,8 +65,12 @@ pub struct Pipeline<R: StateMachine + Clone> {
     resume: resume::ResumeState,
     /// Ticks below this were signed by an earlier process of this identity.
     signed_floor: u64,
-    /// Batches an earlier process of this identity signed, sent again as their epoch comes up.
-    restorable: Vec<gv_codec::SignedEventBatch>,
+    /// The own inputs of every batch an earlier process signed up to this tick are still known.
+    recalled_through: u64,
+    /// When the verified head last moved.
+    advanced_at: u64,
+    /// My signed batches from the verified tick on, by this process or an earlier one.
+    signed_batches: Vec<SignedEventBatch>,
     /// Epoch (and close attempt) an earlier process of this identity promised to sign only from
     /// a close of that attempt or later.
     promise_floor: Option<(u64, u8)>,
@@ -97,6 +104,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             session.match_id,
             rules.ruleset_hash(),
         )?;
+        let clock = replica.next_tick();
         Some(Self {
             key,
             me,
@@ -110,7 +118,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             cheat_pending: false,
             sealed: Sealed::default(),
             outbox: VecDeque::new(),
-            clock: 0,
+            clock,
             events: VecDeque::new(),
             reported_inputs: Vec::new(),
             auditor,
@@ -118,7 +126,9 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             last_peer_checkpoint: None,
             resume: resume::ResumeState::new(restored),
             signed_floor: 0,
-            restorable: Vec::new(),
+            recalled_through: 0,
+            advanced_at: 0,
+            signed_batches: Vec::new(),
             promise_floor: None,
             signed_epoch: None,
             restorable_epoch: None,
@@ -133,6 +143,21 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     /// released signed inputs there, and signing other inputs for the same ticks is equivocation.
     pub fn forbid_signing_below(&mut self, tick: u64) {
         self.signed_floor = self.signed_floor.max(tick);
+    }
+    /// The host still knows the inputs of every batch an earlier process of this identity signed
+    /// up to `tick` (its own-input history holds them): signing those ticks again repeats the same
+    /// inputs, which contradicts nothing. Witnesses may report a later tick than this (the
+    /// storage was lost or rolled back); below that one nothing is signed.
+    pub fn recall_signed_through(&mut self, tick: u64) {
+        self.recalled_through = self.recalled_through.max(tick);
+    }
+    /// My signed batches still waiting to leave. The host records them durably before the head
+    /// that covers them reaches a witness, so a restarted process can still send them.
+    pub fn unreleased_batches(&self) -> impl Iterator<Item = &SignedEventBatch> {
+        self.outbox.iter().filter_map(|s| match &s.out.msg {
+            PipeMsg::Batch(b) if b.record.participant == self.me => Some(b),
+            _ => None,
+        })
     }
     pub fn verified_tick(&self) -> u64 {
         self.replica.next_tick()
@@ -163,14 +188,30 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         let i = self
             .outbox
             .iter()
-            .position(|s| self.auditor.release_covers(s.tick, s.seq))?;
+            .position(|s| self.auditor.release_covers(&s.needs))?;
         self.outbox.remove(i).map(|s| s.out)
     }
-    /// Queue a signed message behind the release gate.
+    /// Queue a message behind the release gate until a head covers what was signed so far: every
+    /// batch and checkpoint is in the log that the head commits. Sending one again therefore asks
+    /// nothing of the witnesses, however slow they are.
     fn enqueue(&mut self, out: Outgoing) {
-        let (tick, seq) = (self.clock, self.auditor.log_len());
-        self.auditor.want_cover(tick, seq);
-        self.outbox.push_back(Stamped { out, tick, seq });
+        self.enqueue_from(0, out);
+    }
+    /// Queue a message made just now that the log does not hold: one of a sealed window.
+    fn enqueue_unlogged(&mut self, out: Outgoing) {
+        self.enqueue_from(self.clock, out);
+    }
+    /// Queue a message first made at tick `tick`. For one that the log does not hold, only a head
+    /// committed from then on shows that no newer process of this identity had taken over.
+    fn enqueue_from(&mut self, tick: u64, out: Outgoing) {
+        let needs = self.auditor.want_cover(tick);
+        self.outbox.push_back(Stamped { out, needs });
+    }
+    /// Queue a message that carries no signature of this node that the log should hold: no head
+    /// has to cover it.
+    fn enqueue_free(&mut self, out: Outgoing) {
+        let needs = Cover::default();
+        self.outbox.push_back(Stamped { out, needs });
     }
     pub fn poll_event(&mut self) -> Option<PipeEvent> {
         self.events.pop_front()
@@ -217,6 +258,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         self.repeat_challenges(now);
         self.repeat_sync(now);
         if std::mem::take(&mut self.epoch_done) {
+            self.advanced_at = now;
             self.auditor.on_epoch(now);
         }
         self.auditor.tick(now);
@@ -224,11 +266,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     }
     fn pump_audit(&mut self) {
         while let Some(m) = self.auditor.poll_msg() {
-            self.outbox.push_back(Stamped {
-                out: m,
-                tick: 0,
-                seq: 0,
-            });
+            self.enqueue_free(m);
         }
         while let Some(e) = self.auditor.poll_event() {
             if let AuditEvent::ProvenEquivocation {
@@ -255,28 +293,28 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         self.restore_signed_due();
         match msg {
             PipeMsg::Batch(b) => {
-                self.note_peer_ahead(from, b.record.start_tick, now);
+                self.note_peer_at(from, b.record.start_tick, now);
                 self.accept_batch(b, now, own);
             }
             PipeMsg::Checkpoint(c) => {
-                self.note_peer_ahead(from, c.claim.epoch_start, now);
+                self.note_peer_at(from, c.claim.epoch_start, now);
                 self.on_checkpoint(c, now);
             }
             // A peer closing a later epoch is ahead, even when it has no batch of its own to
             // send there (a restarted process never signs the window its predecessor signed).
             PipeMsg::Close(c) => {
-                self.note_peer_ahead(from, c.epoch_start, now);
+                self.note_peer_at(from, c.epoch_start, now);
                 self.on_close(from, c, now);
             }
             PipeMsg::CloseProposal {
                 epoch_start,
                 attempt,
             } => {
-                self.note_peer_ahead(from, epoch_start, now);
+                self.note_peer_at(from, epoch_start, now);
                 self.on_close_proposal(from, epoch_start, attempt, now);
             }
             PipeMsg::CloseAck(c) => {
-                self.note_peer_ahead(from, c.epoch_start, now);
+                self.note_peer_at(from, c.epoch_start, now);
                 self.on_close_ack(from, c, now);
             }
             PipeMsg::Seal(s) => self.on_seal(from, s, now),

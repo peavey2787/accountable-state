@@ -296,3 +296,95 @@ fn every_open_of_the_same_storage_is_a_newer_incarnation() {
     let bytes = std::fs::read(file).unwrap();
     assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), 2);
 }
+
+/// Play `ticks` ticks in which player `i` holds `controls[i]`; away players play too, offline.
+fn play_holding(net: &mut Net, ticks: u64, controls: [u16; PLAYERS]) {
+    for _ in 0..ticks {
+        for (node, c) in net.nodes.iter_mut().zip(controls) {
+            node.submit(&c.to_le_bytes()).unwrap();
+        }
+        net.shuttle();
+    }
+}
+
+#[test]
+fn a_restarted_player_signs_on_although_it_had_signed_past_the_certified_tick() {
+    // Player 0 signs ticks 0..40, then the shorter 0..20 that player 1 proposed, which certifies.
+    // Restarted at tick 20 it has to sign 20..40 once more: it knows what it played there from
+    // the batch on record. Nobody else would ever do it for the group: player 1 is gone and
+    // player 2 idle.
+    let dir = scratch("signed-past");
+    let mut net = Net::new(&dir);
+    net.shuttle();
+    net.away = vec![true; PLAYERS];
+    play_holding(&mut net, 20, [0, RIGHT, 0]);
+    play_holding(&mut net, 20, [LEFT, 0, 0]);
+    net.away = vec![false, false, true];
+    while net.nodes[0].state().certified_tick < 20 {
+        play_holding(&mut net, 1, [LEFT, 0, 0]);
+    }
+    assert_eq!(net.nodes[0].state().certified_tick, 20);
+    net.nodes[0].flush();
+    net.away = vec![false, true, false];
+    net.nodes[0] = open(&dir, 0);
+    for who in [0, 2] {
+        rejoin(&mut net, who);
+    }
+    play_holding(&mut net, 300, [LEFT, 0, 0]);
+    for i in [0, 2] {
+        let at = net.nodes[i].state().certified_tick;
+        assert!(at >= 200, "player {i} stalled at {at}");
+    }
+    assert_eq!(net.violations(), 0);
+}
+
+#[test]
+fn a_batch_the_witnesses_heard_of_is_sent_after_a_crash_that_came_before_its_release() {
+    let dir = scratch("unreleased");
+    let mut net = Net::new(&dir);
+    net.shuttle();
+    for _ in 0..20 {
+        net.nodes[0].submit(&LEFT.to_le_bytes()).unwrap();
+    }
+    // The witnesses store the head that covers the batch, and the process dies before any of
+    // their receipts arrives.
+    let sent = drain(&mut net, 0, |_, _| {});
+    assert!(!sent.iter().any(is_first_batch), "released too early");
+
+    net.nodes[0] = open(&dir, 0);
+    let sent = drain(&mut net, 0, |node, reply| {
+        node.receive(reply.0, &reply.1).unwrap()
+    });
+    assert!(sent.iter().any(is_first_batch), "the batch is still unsent");
+}
+
+fn is_first_batch(msg: &PipeMsg) -> bool {
+    matches!(msg, PipeMsg::Batch(b) if b.record.start_tick == 0)
+}
+
+/// Everything node `i` sends to members; the witnesses store what it sends them and each of their
+/// replies is handed to `on_reply`.
+fn drain(
+    net: &mut Net,
+    i: usize,
+    on_reply: impl Fn(&mut AccountableState<GridRules>, (Peer, Vec<u8>)),
+) -> Vec<PipeMsg> {
+    let mut sent = Vec::new();
+    while let Some(out) = net.nodes[i].poll(Instant::now()) {
+        match out {
+            Output::Send(Outgoing::Witness(WitnessOut::Quorum { msg, .. })) => {
+                for w in &mut net.witnesses {
+                    for reply in w.handle(MATCH, &msg) {
+                        let bytes = PipeMsg::Quorum(reply).encode().unwrap();
+                        on_reply(&mut net.nodes[i], (Peer::Witness(w.id()), bytes));
+                    }
+                }
+            }
+            Output::Send(Outgoing::Member { bytes, .. }) => {
+                sent.push(PipeMsg::decode(&bytes).unwrap());
+            }
+            _ => {}
+        }
+    }
+    sent
+}

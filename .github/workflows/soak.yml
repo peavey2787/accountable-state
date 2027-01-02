@@ -1,7 +1,5 @@
 name: Crash and power-cut soak
-# Long run of the real-process soak (docs/45-RELEASE-AND-OPERATIONS.md): three player processes
-# and four witnesses over an impaired TCP relay, crashed and power-cut at random persistence
-# points, cycle after cycle. Each matrix entry uses its own seed so different choices are covered.
+# Long runs of the randomized tests (docs/45-RELEASE-AND-OPERATIONS.md).
 on:
   schedule:
     - cron: '17 3 * * *'
@@ -13,6 +11,22 @@ on:
 permissions:
   contents: read
 jobs:
+  # Random schedules of loss, crashes and absences on the in-process network, for two-of-three,
+  # unanimous and two-player sessions. New ones every night; a failure names the seed to repeat.
+  schedules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GV_CHAOS_RUNS: '300'
+      GV_CHAOS_SEED: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Schedules
+        run: cargo test --release -p gv-edge --lib --locked -- live::chaos_tests
+  # Three player processes and four witnesses over an impaired TCP relay, crashed and power-cut at
+  # random persistence points, cycle after cycle. Each matrix entry uses its own seed so different
+  # choices are covered.
   soak:
     strategy:
       fail-fast: false

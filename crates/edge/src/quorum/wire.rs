@@ -41,9 +41,9 @@ fn check(
     gv_sig::verify(signer, label, body, s).map_err(|_| QuorumError::BadSignature)
 }
 
-/// "Under `ballot` my log head is `auth`, and every signed batch or checkpoint I release ends
-/// at or before `through_tick`." Signed by the owner; stored by witnesses before anything it
-/// covers leaves the owner.
+/// "Under `ballot` my log head is `auth`, and every input batch I have signed ends at or before
+/// `through_tick`." Signed by the owner; stored by witnesses before anything it covers leaves the
+/// owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub ballot: Ballot,

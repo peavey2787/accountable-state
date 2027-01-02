@@ -1,10 +1,12 @@
 //! What this participant has ever released: the tick up to which it signed input batches, the
 //! batches themselves (the most recent ones), the last epoch it promised to sign only from a
 //! close (a close vote; see `gv_edge`'s pipeline `close` module), and the batch set behind its
-//! newest checkpoint. A batch is recorded durably before it leaves, so a restarted process resumes
-//! after it: re-signing a tick it already signed, with different inputs, would be equivocation by
-//! an honest player. The recorded batches are sent again on restart (the same bytes, never a new
-//! signature), so an epoch still certifies when every process of a match died in the middle of it.
+//! newest checkpoint. A batch is recorded durably before it leaves, and before a witness hears of
+//! the head that covers it, so a restarted process resumes after it: re-signing a tick it already
+//! signed, with different inputs, would be equivocation by an honest player. The recorded batches
+//! are sent again on restart (the same bytes), so an epoch still certifies when every process of a
+//! match died in the middle of it. They also tell a restarted process what it played: when an
+//! epoch ended inside one of them, it signs the rest again with those same inputs.
 //! Likewise a restarted process signs the epoch of its newest checkpoint again from the recorded
 //! set, never from another.
 use crate::config::DurableStorage;
@@ -39,6 +41,14 @@ pub(crate) struct Watermark {
 
 fn end_of(b: &SignedEventBatch) -> u64 {
     b.record.start_tick + u64::from(b.record.tick_count)
+}
+
+/// What `b` says its author held on `tick`.
+fn held_on(b: &SignedEventBatch, tick: u64) -> Option<Vec<u8>> {
+    let offset = u32::try_from(tick.checked_sub(b.record.start_tick)?).ok()?;
+    let inside = offset < b.record.tick_count;
+    let held = b.record.held_at(offset).ok().flatten();
+    held.filter(|_| inside).map(<[u8]>::to_vec)
 }
 
 fn encode(through: u64, batches: &[SignedEventBatch]) -> io::Result<Vec<u8>> {
@@ -143,6 +153,14 @@ impl Watermark {
         self.through
     }
 
+    /// What I played on each tick from `from` to the last one I signed, as the recorded batches
+    /// tell it; `None` when they do not cover every one of those ticks.
+    pub(crate) fn played_since(&self, from: u64) -> Option<Vec<Vec<u8>>> {
+        (from..self.through)
+            .map(|tick| self.batches.iter().find_map(|b| held_on(b, tick)))
+            .collect()
+    }
+
     /// The most recent released batches, oldest first.
     pub(crate) fn retained(&self) -> &[SignedEventBatch] {
         &self.batches
@@ -193,7 +211,8 @@ impl Watermark {
         self.promised = Some(promise);
         Ok(())
     }
-    fn release_batch(&mut self, b: &SignedEventBatch) -> io::Result<()> {
+    /// Record my signed batch `b` durably, unless it already is.
+    pub(crate) fn release_batch(&mut self, b: &SignedEventBatch) -> io::Result<()> {
         if self.batches.iter().any(|x| x.record == b.record) {
             return Ok(());
         }
@@ -386,6 +405,25 @@ mod tests {
         assert_eq!(reopened.encode(), at_60.encode());
         std::fs::write(storage.file(EPOCH_SUFFIX), [0, 7]).unwrap();
         assert!(Watermark::open(&storage).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_recorded_batches_tell_what_was_played_unless_a_tick_is_missing() {
+        let dir = std::env::temp_dir().join(format!("gv-wm-played-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = DurableStorage::at(dir.join("node"));
+        let me = SigningKey::from_seed([1; 32]);
+        let mut w = Watermark::open(&storage).unwrap();
+        assert_eq!(w.played_since(0), Some(vec![]), "nothing was ever signed");
+        w.release(&batch(&me, 20), &me.id()).unwrap();
+        w.release(&batch(&me, 40), &me.id()).unwrap();
+        assert_eq!(w.played_since(30), Some(vec![vec![0, 0]; 30]));
+        assert_eq!(w.played_since(60), Some(vec![]));
+        assert_eq!(w.played_since(80), Some(vec![]));
+        assert_eq!(w.played_since(19), None, "tick 19 is in no batch");
+        w.release(&batch(&me, 80), &me.id()).unwrap();
+        assert_eq!(w.played_since(30), None, "ticks 60 to 79 are in no batch");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

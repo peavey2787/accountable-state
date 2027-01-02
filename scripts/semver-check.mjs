@@ -29,13 +29,17 @@ if (releases.length === 0) {
   process.exit(0);
 }
 const [baseline] = releases[0];
-// The baseline is exported to a short temporary path: built under target/, its paths outgrow
-// MASM's line limit for the assembly in blake3 on Windows.
+// The baseline is exported to, and everything built in, a short temporary path: under target/, the
+// paths outgrow MASM's line limit for the assembly in blake3, and the linker's 260 characters, on
+// Windows.
 const root = mkdtempSync(path.join(os.tmpdir(), 'semver-'));
 try {
   const archive = execFileSync('git', ['archive', '--format=tar', baseline], { maxBuffer: 1 << 30 });
   execFileSync('tar', ['-x', '-C', root], { input: archive });
-  execFileSync('cargo-semver-checks', ['semver-checks', '--workspace', '--baseline-root', root], { stdio: 'inherit' });
+  execFileSync('cargo-semver-checks', ['semver-checks', '--workspace', '--baseline-root', root], {
+    stdio: 'inherit',
+    env: { ...process.env, CARGO_TARGET_DIR: path.join(root, 'target') },
+  });
 } catch {
   console.error(`FAIL: the public API is not semver-compatible with ${baseline}`);
   process.exit(1);

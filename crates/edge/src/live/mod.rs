@@ -4,6 +4,7 @@ pub mod auditor;
 pub(crate) mod gate;
 pub mod msg;
 pub mod pipeline;
+mod resend;
 pub mod resume;
 pub mod stream;
 pub mod timeline;
@@ -21,7 +22,11 @@ pub use timeline::{AdvanceError, Prediction, Timeline, TimelineStats};
 #[cfg(test)]
 mod anchor_tests;
 #[cfg(test)]
+mod chaos_tests;
+#[cfg(test)]
 mod conflict_detection_tests;
+#[cfg(test)]
+mod liveness_tests;
 #[cfg(test)]
 mod netsim;
 #[cfg(test)]
@@ -34,5 +39,7 @@ mod recovery_tests;
 mod resume_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod witness_sim;
 #[cfg(test)]
 mod writeahead_tests;

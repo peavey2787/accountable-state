@@ -5,6 +5,7 @@
 //! answers with the same end. If several propose at once, the shortest end wins and the others
 //! also sign the (identical-prefix) shorter batch. Nobody signs a longer end after a shorter one,
 //! so an end that every submitter signed is never undercut by a later proposal.
+use super::attempts::Waiting;
 use super::close::CloseRound;
 use super::config::{OwnInputs, PipeEvent};
 use super::{Pipeline, Stage};
@@ -23,8 +24,8 @@ pub(super) struct Collect {
     batches: Vec<Vec<SignedEventBatch>>,
     future: Vec<SignedEventBatch>,
     owed: Option<u64>,
-    /// Tick at which the current epoch first held a batch; drives the close timeout.
-    pub(super) first_seen: Option<u64>,
+    /// The wait for the rest of the current epoch's batches, once it holds one; drives its close.
+    pub(super) waiting: Option<Waiting>,
     pub(super) reported_silent: Vec<ParticipantId>,
     /// Closing the current epoch without its silent participants (see `close`).
     pub(super) close: CloseRound,
@@ -35,22 +36,18 @@ impl Collect {
             batches: vec![Vec::new(); slots],
             future: Vec::new(),
             owed: None,
-            first_seen: None,
+            waiting: None,
             reported_silent: Vec::new(),
             close: CloseRound::default(),
         }
     }
-    /// A longer batch for the epoch that just closed can arrive while it certifies; once the
-    /// window moves on it is stale, and must not be compared with the next window's batches.
-    pub(super) fn drop_before(&mut self, ws: u64) {
-        self.batches
-            .iter_mut()
-            .for_each(|slot| slot.retain(|b| b.record.start_tick >= ws));
-    }
+    /// Forget everything about the epoch being collected, its close timer included. That goes for
+    /// a batch that arrived while the epoch certified too: once the window moves on it is stale,
+    /// and must not be compared with the next window's batches or start the timer for them.
     pub(super) fn reset_epoch(&mut self) {
         self.batches.iter_mut().for_each(Vec::clear);
         self.owed = None;
-        self.first_seen = None;
+        self.waiting = None;
         self.reported_silent.clear();
     }
     pub(super) fn slot_is_empty(&self, slot: usize) -> bool {
@@ -76,11 +73,11 @@ impl Collect {
     fn min_end(&self, slot: usize) -> Option<u64> {
         self.batches[slot].iter().map(end_of).min()
     }
-    /// The shortest end every slot in `slots` has signed.
     /// Ends of the windows `slot`'s author has signed for this epoch.
     pub(super) fn ends(&self, slot: usize) -> impl Iterator<Item = u64> + '_ {
         self.batches[slot].iter().map(end_of)
     }
+    /// The shortest end every slot in `slots` has signed.
     pub(super) fn common_end(&self, slots: &[usize]) -> Option<u64> {
         let first = *slots.first()?;
         self.batches[first]
@@ -173,52 +170,90 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     pub(super) fn submitter_slots(&self) -> Vec<usize> {
         self.session.roster.submitters()
     }
+    /// Below this tick an earlier process of this identity signed inputs that are not known any
+    /// more: signing there could contradict them. Ticks whose signed inputs are still known are
+    /// signed again like those of a process that never stopped.
+    fn sign_floor(&self) -> u64 {
+        let claimed = Some(self.auditor.sign_floor()).filter(|t| *t > self.recalled_through);
+        claimed.unwrap_or(0).max(self.signed_floor)
+    }
+    /// My batch for the window from the verified tick to `end`, signed now unless I already signed
+    /// that window. It is never signed twice: signatures are randomized, so the second one would
+    /// be another batch with other bytes, and nodes that hold different ones compute different
+    /// input roots and never agree on the epoch.
     fn sign_batch(&mut self, end: u64, own: OwnInputs<'_>) -> Option<SignedEventBatch> {
         if self.auditor.persistence_failed() {
             return None; // fail closed: sign nothing new while the write-ahead store fails
         }
+        if !matches!(self.stage, Stage::Collect) {
+            return None; // the epoch's set is settled
+        }
         let slot = self.my_slot()?;
+        let b = match self.signed_through_end(end) {
+            Some(b) => b,
+            None => self.sign_window(end, own)?,
+        };
+        self.collect.batches[slot].push(b.clone());
+        self.start_waiting();
+        Some(b)
+    }
+    fn sign_window(&mut self, end: u64, own: OwnInputs<'_>) -> Option<SignedEventBatch> {
         let ws = self.ws();
-        if ws < self.auditor.sign_floor().max(self.signed_floor) {
-            return None; // a previous incarnation's committed head covers these ticks
+        if ws < self.sign_floor() {
+            return None;
         }
         let head = self.replica.next_batch_head(self.me)?;
         let inputs = own(ws, end).filter(|i| i.len() as u64 == end - ws)?;
         let b = pack(self.session.match_id, self.me, head, ws, &inputs, &self.key)?;
-        self.collect.batches[slot].push(b.clone());
-        self.collect.first_seen.get_or_insert(self.clock);
         self.auditor.record_my_batch(&b);
+        self.signed_batches.push(b.clone());
         Some(b)
     }
-    /// Remember batches a previous process of this identity signed and released. The ticks they
-    /// cover are never signed a second time, so sending them again, unchanged, is the only way to
-    /// complete their epochs.
+    /// The batch I signed for the window from the verified tick to `end`, if I did.
+    fn signed_through_end(&self, end: u64) -> Option<SignedEventBatch> {
+        self.signed_now().find(|b| end_of(b) == end).cloned()
+    }
+    /// My signed batches for the epoch being collected.
+    fn signed_now(&self) -> impl Iterator<Item = &SignedEventBatch> {
+        let (ws, head) = (self.ws(), self.replica.next_batch_head(self.me));
+        self.signed_batches.iter().filter(move |b| {
+            b.record.start_tick == ws && Some(b.record.previous_batch_hash) == head
+        })
+    }
+    /// Remember batches a previous process of this identity signed: they are sent again, unchanged,
+    /// as their epochs come up. Call it once the auditor has its log and its witnesses
+    /// ([`Auditor::enable_witness_quorum`]), after [`Self::keep_close_promise`].
+    ///
+    /// [`Auditor::enable_witness_quorum`]: crate::live::Auditor::enable_witness_quorum
     pub fn restore_own_batches(&mut self, batches: Vec<SignedEventBatch>) {
-        self.restorable = batches;
+        let mine = |b: &SignedEventBatch| b.record.participant == self.me && b.verify().is_ok();
+        self.signed_batches = batches.into_iter().filter(mine).collect();
+        for b in &self.signed_batches {
+            self.auditor.note_signed(b);
+            // It was signed once its last tick had been played: the match is at least that far.
+            self.clock = self.clock.max(end_of(b));
+        }
         self.restore_due();
     }
-    /// Send again the remembered batches that start at the verified tick.
+    /// Collect, and send again, the batches an earlier process signed for the current epoch.
     pub(super) fn restore_due(&mut self) {
-        if self.restorable.is_empty() {
-            return;
-        }
         let ws = self.ws();
-        self.restorable.retain(|b| b.record.start_tick >= ws);
-        let Some(slot) = self.my_slot() else { return };
+        self.signed_batches.retain(|b| b.record.start_tick >= ws);
+        let Some(slot) = self
+            .my_slot()
+            .filter(|_| matches!(self.stage, Stage::Collect))
+        else {
+            return;
+        };
         let due: Vec<SignedEventBatch> = self
-            .restorable
-            .iter()
-            .filter(|b| b.record.start_tick == ws && !self.collect.has_end(slot, end_of(b)))
+            .signed_now()
+            .filter(|b| !self.collect.has_end(slot, end_of(b)))
             .cloned()
             .collect();
         for b in due {
-            let extends =
-                self.replica.next_batch_head(self.me) == Some(b.record.previous_batch_hash);
-            if b.verify().is_ok() && b.record.participant == self.me && extends {
-                self.collect.batches[slot].push(b.clone());
-                self.collect.first_seen.get_or_insert(self.clock);
-                self.enqueue(Outgoing::all(PipeMsg::Batch(b)));
-            }
+            self.collect.batches[slot].push(b.clone());
+            self.start_waiting();
+            self.enqueue(Outgoing::all(PipeMsg::Batch(b)));
         }
     }
     fn respond(&mut self, end: u64, own: OwnInputs<'_>) {
@@ -290,7 +325,6 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     fn batch_slot(&self, b: &SignedEventBatch) -> Option<usize> {
         let ok = b.verify().is_ok()
             && b.record.match_id == self.session.match_id
-            && b.record.participant != self.me
             && b.record.tick_count > 0
             && b.record.tick_count <= self.cfg.max_window;
         ok.then(|| self.session.roster.index_of(&b.record.participant))
@@ -298,6 +332,9 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             .filter(|slot| self.submitter_slots().contains(slot))
     }
     pub(super) fn accept_batch(&mut self, b: SignedEventBatch, now: u64, own: OwnInputs<'_>) {
+        if b.record.participant == self.me {
+            return; // a coordinator shares every batch it would close with, mine included
+        }
         let Some(slot) = self.batch_slot(&b) else {
             self.fault("rejected malformed batch");
             return;
@@ -335,7 +372,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             inputs: held_inputs(&b),
         });
         self.collect.batches[slot].push(b);
-        self.collect.first_seen.get_or_insert(now);
+        self.start_waiting();
         if matches!(self.stage, Stage::Collect) {
             self.answer_proposal(end, now, own);
             self.try_complete(now);
@@ -411,14 +448,13 @@ mod tests {
     }
 
     #[test]
-    fn a_late_batch_for_a_finished_window_is_dropped_when_the_window_moves_on() {
+    fn a_late_batch_for_a_finished_window_is_dropped_with_its_timer_when_the_window_moves_on() {
         let key = SigningKey::from_seed([3; 32]);
         let mut c = Collect::new(1);
         c.batches[0].push(batch(&key, 100, 100));
-        c.batches[0].push(batch(&key, 180, 20));
-        c.drop_before(180);
-        assert_eq!(c.batches[0].len(), 1);
-        assert_eq!(c.batches[0][0].record.start_tick, 180);
-        assert!(c.has_end(0, 200));
+        c.waiting = Some(Waiting::from_now(190));
+        c.reset_epoch();
+        assert!(c.is_empty());
+        assert!(c.waiting.is_none());
     }
 }

@@ -1,70 +1,23 @@
 //! Reconnection on the in-process network: a peer that was away proves itself and catches up
 //! from certified epochs; replayed, forged and duplicate claims are refused.
 use super::msg::{Dest, PipeMsg, SignedEpoch};
-use super::netsim::{busy, config, net_with, Net, MATCH};
-use super::pipeline::{PeerEvent, PipeEvent, PipelineConfig};
+use super::netsim::{trio, Net, MATCH};
+use super::pipeline::{PeerEvent, PipeEvent};
 use super::resume::{ResumeMsg, SignedProof};
-use super::Pipeline;
 use crate::fixtures::Cast;
-use crate::testkit::GridRules;
-use crate::CertifiedEpoch;
-use gv_core::Certification;
-
-fn trio_config() -> PipelineConfig {
-    let mut cfg = config();
-    cfg.close_after_ticks = Some(60);
-    cfg
-}
-
-fn trio() -> Net {
-    let cast = Cast::with_policy(3, MATCH, Certification::Threshold { min: 2 });
-    net_with(
-        cast,
-        vec![busy(1, 900), busy(2, 900), busy(3, 900)],
-        trio_config(),
-        2,
-    )
-}
-
-/// A new process for peer `i` from an archive of the epochs peer `from` certified that end at or
-/// before `through`.
-fn archived(n: &Net, i: usize, from: usize, through: u64) -> Pipeline<GridRules> {
-    let mut replica = n.cast.replica().live();
-    let saved = n.peers[from]
-        .pipe
-        .replica()
-        .accepted()
-        .iter()
-        .filter(|e| e.checkpoint.epoch_start + u64::from(e.checkpoint.epoch_length) <= through);
-    for e in saved {
-        let cert = CertifiedEpoch::from_accepted(e, &n.cast.session).expect("certified");
-        replica.apply_certified(&cert).expect("restores");
-    }
-    let mut pipe = Pipeline::new(n.cast.keys[i].clone(), replica, trio_config()).expect("pipeline");
-    pipe.auditor_mut().use_ephemeral_store_for_tests();
-    pipe
-}
 
 /// Peer `i` restarts as a new process from an archive of everything peer `from` certified.
 fn restart_from(n: &mut Net, i: usize, from: usize) {
-    n.peers[i].pipe = archived(n, i, from, u64::MAX);
+    n.peers[i].pipe = n.archived(i, from, u64::MAX);
 }
 
 /// Peer `i`'s process dies and a new one starts from its own storage: the epochs it saved (those
 /// ending by `saved_through`) and its write-ahead audit log (held in memory by the test store, so
 /// it is handed over).
 fn crash(n: &mut Net, i: usize, saved_through: u64) {
-    let mut pipe = archived(n, i, i, saved_through);
+    let mut pipe = n.archived(i, i, saved_through);
     std::mem::swap(pipe.auditor_mut(), n.peers[i].pipe.auditor_mut());
     n.peers[i].pipe = pipe;
-}
-
-fn reconnect(n: &mut Net, i: usize) {
-    let ids: Vec<_> = n.cast.keys.iter().map(gv_sig::SigningKey::id).collect();
-    for j in (0..ids.len()).filter(|j| *j != i) {
-        n.peers[i].pipe.peer_up(ids[j]);
-        n.peers[j].pipe.peer_up(ids[i]);
-    }
 }
 
 fn peer_events(n: &Net, i: usize) -> Vec<PeerEvent> {
@@ -93,7 +46,7 @@ fn an_absent_peer_resumes_and_catches_up_from_certified_epochs() {
     assert!(ahead >= 100, "play went on without the absent peer");
     assert_eq!(n.peers[2].pipe.verified_tick(), 0);
     n.offline[2] = false;
-    reconnect(&mut n, 2);
+    n.reconnect(2);
     n.run(120);
     assert!(
         n.peers[2].pipe.verified_tick() >= ahead,
@@ -115,7 +68,7 @@ fn a_process_restarted_at_the_head_still_reports_that_it_caught_up() {
     let restored = n.peers[2].pipe.verified_tick();
     assert!(restored >= 100, "the archive holds the group's play");
     n.offline[2] = false;
-    reconnect(&mut n, 2);
+    n.reconnect(2);
     n.run(120);
     assert!(caught_up(&n, 2), "{:?}", peer_events(&n, 2));
     assert!(
@@ -180,7 +133,7 @@ fn a_lost_challenge_or_proof_is_asked_again_and_the_peer_still_catches_up() {
                 PipeMsg::Resume(ResumeMsg::Challenge { .. } | ResumeMsg::Proof(_))
             )
     });
-    reconnect(&mut n, 2);
+    n.reconnect(2);
     n.run(200);
     assert!(
         n.peers[2].pipe.verified_tick() >= ahead,
@@ -388,7 +341,7 @@ fn crash_after_signing(saved_through: u64) {
     crash(&mut n, 0, saved_through);
     assert_eq!(n.peers[0].pipe.verified_tick(), saved_through.min(40));
     n.peers[0].pipe.restore_signed_epoch(record);
-    reconnect(&mut n, 0);
+    n.reconnect(0);
     n.run(600);
     for i in 0..2 {
         assert!(

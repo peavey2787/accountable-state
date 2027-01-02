@@ -3,8 +3,9 @@
 use super::{AuditEvent, Auditor, Evidence, Outgoing, PipeMsg};
 use crate::audit::Authenticator;
 use crate::audit::Ledger;
-use crate::live::gate::{Gate, Step};
+use crate::live::gate::{Cover, Gate, Step};
 use crate::quorum::{Claim, Phase, QuorumMsg, WitnessSet};
+use gv_codec::SignedEventBatch;
 use gv_core::ParticipantId;
 
 impl Auditor {
@@ -105,26 +106,38 @@ impl Auditor {
         self.outbox.push_back(Outgoing::all(PipeMsg::Auth(a)));
     }
 
-    /// Everything stamped `(tick, seq)` is covered by a committed head (always true without a
-    /// register).
-    pub(crate) fn release_covers(&self, tick: u64, seq: u64) -> bool {
-        self.register.as_ref().is_none_or(|g| g.covers(tick, seq))
+    /// Everything queued at `at` is covered by a committed head (always true without a register).
+    pub(crate) fn release_covers(&self, at: &Cover) -> bool {
+        self.register.as_ref().is_none_or(|g| g.covers(at))
     }
 
-    /// Something stamped `(tick, seq)` is waiting for a committed head.
-    pub(crate) fn want_cover(&mut self, tick: u64, seq: u64) {
+    /// Something is about to wait for a committed head: what that head must cover. It must be
+    /// signed at `tick` or later.
+    pub(crate) fn want_cover(&mut self, tick: u64) -> Cover {
+        let at = self.standing(tick);
         if let Some(g) = self.register.as_mut() {
-            g.want(tick, seq);
+            g.want(at);
+        }
+        at
+    }
+
+    fn standing(&self, tick: u64) -> Cover {
+        Cover {
+            tick,
+            seq: self.log.len(),
+            signed_through: self.signed_through,
         }
     }
 
-    /// Ticks below this were covered by a previous incarnation's claim: sign nothing there.
-    pub(crate) fn sign_floor(&self) -> u64 {
-        self.register.as_ref().map_or(0, Gate::floor)
+    /// Every batch this process signs ends by the tick the next claim names.
+    pub(crate) fn note_signed(&mut self, b: &SignedEventBatch) {
+        let end = b.record.start_tick + u64::from(b.record.tick_count);
+        self.signed_through = self.signed_through.max(end);
     }
 
-    pub(crate) fn log_len(&self) -> u64 {
-        self.log.len()
+    /// A previous incarnation claimed to have signed batches up to this tick.
+    pub(crate) fn sign_floor(&self) -> u64 {
+        self.register.as_ref().map_or(0, Gate::floor)
     }
 
     /// Time-driven register work: retransmit, propose a head when something waits, expire
@@ -139,8 +152,9 @@ impl Auditor {
         g.gatherer.expire(now);
         if ready && g.needs_claim() && self.make_durable() {
             let a = self.log.sign_authenticator(self.ruleset, &self.key);
+            let standing = self.standing(now);
             if let Some(g) = self.register.as_mut() {
-                g.propose(a, now);
+                g.propose(a, standing);
             }
         }
     }

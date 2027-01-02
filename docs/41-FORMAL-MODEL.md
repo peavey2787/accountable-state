@@ -22,7 +22,8 @@ NoConflictingAccepted, InvalidNeverProves, NoSelfEquivocation. Action properties
 AnsweredStaysAnswered, ChallengeOpenedOnce. Liveness: EquivocationConverges.
 `CloseVote.tla`: NoConflictingCertificates (no two certificates for one epoch over different
 batch sets), with signers that crash, keep their promise durably and answer any attempt not
-below it, and a coordinator that must adopt the highest-ranked set reported to it.
+below it, and a coordinator that must adopt the highest-ranked set reported to it. The model checks
+safety only; that a close is eventually reached is tested ([43](43-PROOF-QUEUE-RECONNECTION-RESTART.md#closing-an-epoch)).
 
 Model: one contested slot per signer, statements with values 1..3, Byzantine signers and
 witnesses, lossy relay, crash/recover, one challenge id. Validity reads signatures only, so

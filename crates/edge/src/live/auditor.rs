@@ -148,6 +148,8 @@ pub struct Auditor {
     /// Witness-quorum head register (recovery and release gate); `None` in peers-only mode.
     register: Option<Gate>,
     fenced: bool,
+    /// The end of the last input batch this process signed.
+    signed_through: u64,
 }
 
 /// Who has answered the anchor check after a (re)start. Every peer receives every head I sign,
@@ -255,6 +257,7 @@ impl Auditor {
             anchor: AnchorCheck::default(),
             register: None,
             fenced: false,
+            signed_through: 0,
         })
     }
 
@@ -702,6 +705,7 @@ impl Auditor {
     // ---- recording -------------------------------------------------------------
 
     pub fn record_my_batch(&mut self, b: &SignedEventBatch) {
+        self.note_signed(b);
         if let Ok(bytes) = b.encode() {
             let _ = self
                 .log
@@ -811,8 +815,7 @@ impl Auditor {
             return; // unresolved recovery: never sign a head that could contradict an earlier one
         }
         if self.register.is_some() {
-            let seq = self.log.len();
-            self.want_cover(now, seq);
+            self.want_cover(now);
             self.pump_register();
             self.send_fork_if_scripted();
             return;

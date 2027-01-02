@@ -5,6 +5,7 @@
 use super::config::{PipeEvent, Violation, ViolationKind};
 use super::Pipeline;
 use crate::live::msg::{Close, Outgoing, PipeMsg, SignedEpoch};
+use crate::live::resend::Resend;
 use crate::{
     verify_checkpoint_evidence_with, Checkpoint, CheckpointEvidence, EvidenceVerdict,
     InputViolation, SignedCheckpoint, StateMachine,
@@ -18,10 +19,8 @@ const EARLY_PER_MEMBER: usize = 16;
 /// Well inside any close timeout, so a peer that lost my batch completes the full set before it
 /// could close the epoch without me (an honest signer never signs two sets for one epoch).
 const RESEND_EVERY_TICKS: u64 = 10;
-/// The resend gap doubles after every resend up to this (or half the close timeout, if lower).
-/// Each round re-queues signed messages on an ordered channel; on a lossy link a fixed short
-/// gap queues copies faster than the link drains them, and the next epoch's messages wait
-/// behind an ever-growing backlog of stale ones.
+/// The resend gap doubles after every resend up to this (or half the close timeout, if lower):
+/// each round re-queues signed messages on an ordered channel, which a lossy link drains slowly.
 const MAX_RESEND_GAP_TICKS: u64 = 640;
 
 pub(super) enum Stage {
@@ -40,10 +39,8 @@ pub(super) struct Certify {
     inputs: Vec<Option<SignedEventBatch>>,
     previous_state: Vec<u8>,
     received: Vec<SignedCheckpoint>,
-    /// Tick this participant's batch and checkpoint for the epoch were last sent.
-    sent_at: u64,
-    /// Ticks until the next resend.
-    resend_gap: u64,
+    /// When to send this participant's part of the epoch again.
+    resend: Resend,
     /// Signers whose claim replay proved false.
     liars: Vec<ParticipantId>,
     /// Signers whose differing claim has already been examined.
@@ -116,8 +113,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             inputs,
             previous_state,
             received: Vec::new(),
-            sent_at: now,
-            resend_gap: RESEND_EVERY_TICKS,
+            resend: resend_timer(self.cfg.close_after_ticks),
             liars: Vec::new(),
             judged: Vec::new(),
             close,
@@ -186,11 +182,9 @@ impl<R: StateMachine + Clone> Pipeline<R> {
         let Stage::Certify(c) = &mut self.stage else {
             return;
         };
-        if now < c.sent_at + c.resend_gap {
+        if !c.resend.due(now) {
             return;
         }
-        c.sent_at = now;
-        c.resend_gap = next_resend_gap(c.resend_gap, self.cfg.close_after_ticks);
         // A sealed epoch's batches travel only as reveals; resending them in the clear would leak.
         let batch = mine
             .filter(|_| !c.sealed)
@@ -341,40 +335,34 @@ impl<R: StateMachine + Clone> Pipeline<R> {
             sealed: c.sealed,
         });
         self.stage = Stage::Collect;
-        let ws = self.ws();
-        self.collect.drop_before(ws);
+        self.collect.reset_epoch();
         self.epoch_done = true;
         self.restore_signed_due();
     }
 }
 
-/// Double the gap, capped at [`MAX_RESEND_GAP_TICKS`] and, when epochs can close on a timeout,
-/// at half that timeout so a peer that lost my batch still gets it before it could close.
-fn next_resend_gap(gap: u64, close_after: Option<u64>) -> u64 {
-    let cap = close_after.map_or(MAX_RESEND_GAP_TICKS, |c| {
-        (c / 2).clamp(RESEND_EVERY_TICKS, MAX_RESEND_GAP_TICKS)
-    });
-    (gap * 2).min(cap)
+/// The timer that sends this participant's part of an epoch again. When epochs can close on a
+/// timeout, no gap is longer than half of it, so a peer that lost my batch still gets it before it
+/// could close.
+fn resend_timer(close_after: Option<u64>) -> Resend {
+    let most = close_after.map_or(MAX_RESEND_GAP_TICKS, |c| (c / 2).min(MAX_RESEND_GAP_TICKS));
+    Resend::new(RESEND_EVERY_TICKS, most)
 }
 
 #[cfg(test)]
-mod resend_gap_tests {
+mod tests {
     use super::*;
 
-    #[test]
-    fn gap_doubles_up_to_the_cap() {
-        let gaps: Vec<u64> = std::iter::successors(Some(RESEND_EVERY_TICKS), |g| {
-            Some(next_resend_gap(*g, None))
-        })
-        .take(9)
-        .collect();
-        assert_eq!(gaps, [10, 20, 40, 80, 160, 320, 640, 640, 640]);
+    fn longest_gap(close_after: Option<u64>) -> Option<u64> {
+        let mut timer = resend_timer(close_after);
+        let sent: Vec<u64> = (0..5_000).filter(|now| timer.due(*now)).collect();
+        sent.windows(2).map(|w| w[1] - w[0]).max()
     }
 
     #[test]
-    fn gap_stays_inside_half_the_close_timeout() {
-        assert_eq!(next_resend_gap(20, Some(60)), 30);
-        assert_eq!(next_resend_gap(30, Some(60)), 30);
-        assert_eq!(next_resend_gap(10, Some(4)), RESEND_EVERY_TICKS);
+    fn an_epoch_is_sent_again_within_half_the_close_timeout() {
+        assert_eq!(longest_gap(None), Some(MAX_RESEND_GAP_TICKS));
+        assert_eq!(longest_gap(Some(60)), Some(30));
+        assert_eq!(longest_gap(Some(4)), Some(RESEND_EVERY_TICKS));
     }
 }

@@ -9,9 +9,13 @@ pub(crate) struct OwnInputs {
 
 impl OwnInputs {
     pub(crate) fn new(from: u64) -> Self {
+        Self::known(from, Vec::new())
+    }
+    /// What was played on each tick from `from` on.
+    pub(crate) fn known(from: u64, controls: Vec<Vec<u8>>) -> Self {
         Self {
             from,
-            controls: VecDeque::new(),
+            controls: controls.into(),
         }
     }
     pub(crate) fn push(&mut self, control: Vec<u8>) {
@@ -56,5 +60,13 @@ mod tests {
         assert_eq!(o.range(12, 14), Some(vec![vec![3], vec![4]]));
         o.release_before(100);
         assert_eq!(o.range(14, 14), Some(vec![]));
+    }
+
+    #[test]
+    fn inputs_known_from_an_earlier_process_are_followed_by_new_ones() {
+        let mut o = OwnInputs::known(10, vec![vec![1], vec![2]]);
+        o.push(vec![3]);
+        assert_eq!(o.range(10, 13), Some(vec![vec![1], vec![2], vec![3]]));
+        assert_eq!(o.range(9, 10), None);
     }
 }

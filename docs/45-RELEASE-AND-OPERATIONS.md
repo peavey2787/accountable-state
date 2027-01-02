@@ -85,6 +85,12 @@ restart it cleanly. After every cycle the group must catch up and play on with n
 `GV_SOAK_CYCLES` and `GV_SOAK_SEED` set its length and choices; the scheduled `soak` workflow
 runs it long.
 
+The soak takes seconds per crash and plays one kind of session.
+`crates/edge/src/live/chaos_tests.rs` runs random schedules of loss, crashes and absences on the
+in-process network instead, for two-of-three, unanimous and two-player sessions; after each, the
+network heals and the players still there must certify on with no accusation. `GV_CHAOS_RUNS` and
+`GV_CHAOS_SEED` set how many and which; the same workflow runs 300 new ones of each kind a night.
+
 Real wide-area testing needs two separated networks (for example one machine on and one off a VPN)
 and is not run here.
 

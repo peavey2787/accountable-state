@@ -10,7 +10,7 @@ use gv_core::{Digest, ParticipantId, Session};
 use gv_edge::export::{export_audit, export_match, DisclosurePolicy, ExportError};
 use gv_edge::feed::SignedEvent;
 use gv_edge::live::{PipeEvent, PipeMsg, Pipeline, SealError};
-use gv_edge::quorum::WitnessSet;
+use gv_edge::quorum::{QuorumMsg, WitnessSet};
 use gv_replay::{ActionOrdering, StateMachine};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -72,8 +72,7 @@ impl<M: StateMachine + Clone> AccountableState<M> {
             .restore(config.session.clone(), machine.clone())
             .map_err(|e| OpenError::Recovery(format!("{e:?}")))?;
         let watermark = Watermark::open(&config.storage)?;
-        // Never sign a tick this participant already released a batch for (it may have been
-        // signed with other inputs before a crash): resume after it.
+        // Resume after every tick this participant already signed a batch for.
         let start = replica.next_tick().max(watermark.through());
         let me = config.key.id();
         let width = config.pipeline.idle_input.len();
@@ -82,14 +81,6 @@ impl<M: StateMachine + Clone> AccountableState<M> {
         let mut pipe = Pipeline::new(config.key.clone(), replica, config.pipeline)
             .ok_or(OpenError::NotInRoster)?;
         pipe.set_incarnation(crate::incarnation::next(&config.storage)?);
-        pipe.forbid_signing_below(watermark.through());
-        pipe.restore_own_batches(watermark.retained().to_vec());
-        if let Some((epoch, attempt)) = watermark.promised() {
-            pipe.keep_close_promise(epoch, attempt);
-        }
-        if let Some(epoch) = watermark.signed_epoch() {
-            pipe.restore_signed_epoch(epoch);
-        }
         for w in &config.witnesses {
             pipe.auditor_mut().admit_witness(*w);
         }
@@ -116,6 +107,8 @@ impl<M: StateMachine + Clone> AccountableState<M> {
             quorum,
             &mut sink,
         )?;
+        // After the audit log and the witness register: what is sent again waits for a head too.
+        let own = restore_signed(&watermark, &mut pipe, start);
         Ok(Self {
             pipe,
             machine,
@@ -126,7 +119,7 @@ impl<M: StateMachine + Clone> AccountableState<M> {
             #[cfg(feature = "fault-injection")]
             epoch_ticks,
             now: start,
-            own: OwnInputs::new(start),
+            own,
             checkpoint: None,
             persist,
             watermark,
@@ -344,10 +337,7 @@ impl<M: StateMachine + Clone> AccountableState<M> {
             return Some(Output::Send(o));
         }
         if let Some((to, msg)) = self.pipe.auditor_mut().poll_quorum() {
-            return Some(Output::Send(Outgoing::Witness(WitnessOut::Quorum {
-                to,
-                msg: Box::new(msg),
-            })));
+            return Some(self.witness_message(to, msg));
         }
         if let Some(r) = self.pipe.auditor_mut().poll_witness_response() {
             if self.witnesses {
@@ -360,6 +350,23 @@ impl<M: StateMachine + Clone> AccountableState<M> {
             return Some(out);
         }
         self.events.pop_front().map(Output::Event)
+    }
+
+    /// A register message, once every batch the head in it may cover is on disk: should this
+    /// process die now, its successor learns from the witnesses that those ticks were signed, and
+    /// needs the batches to send them or to sign the same inputs again.
+    fn witness_message(&mut self, to: Option<ParticipantId>, msg: QuorumMsg) -> Output {
+        for b in self.pipe.unreleased_batches() {
+            if let Err(e) = self.watermark.release_batch(b) {
+                return Output::Event(PipeEvent::Fault(format!(
+                    "witness message withheld, a signed batch could not be recorded: {e}"
+                )));
+            }
+        }
+        Output::Send(Outgoing::Witness(WitnessOut::Quorum {
+            to,
+            msg: Box::new(msg),
+        }))
     }
 
     fn next_message(&mut self) -> Option<Output> {
@@ -378,6 +385,36 @@ impl<M: StateMachine + Clone> AccountableState<M> {
             Err(e) => Some(Output::Event(PipeEvent::Fault(format!(
                 "encode failed: {e:?}"
             )))),
+        }
+    }
+}
+
+/// Hand the pipeline everything an earlier process of this participant signed or promised.
+///
+/// No tick it signed is ever signed with other inputs. When the recorded batches tell every input
+/// it signed beyond the restored chain, signing there repeats them; otherwise nothing is signed
+/// before `start`. Returns the inputs known so far.
+fn restore_signed<M: StateMachine + Clone>(
+    watermark: &Watermark,
+    pipe: &mut Pipeline<M>,
+    start: u64,
+) -> OwnInputs {
+    if let Some((epoch, attempt)) = watermark.promised() {
+        pipe.keep_close_promise(epoch, attempt);
+    }
+    if let Some(epoch) = watermark.signed_epoch() {
+        pipe.restore_signed_epoch(epoch);
+    }
+    pipe.restore_own_batches(watermark.retained().to_vec());
+    let from = pipe.verified_tick();
+    match watermark.played_since(from) {
+        Some(played) => {
+            pipe.recall_signed_through(watermark.through());
+            OwnInputs::known(from, played)
+        }
+        None => {
+            pipe.forbid_signing_below(watermark.through());
+            OwnInputs::new(start)
         }
     }
 }

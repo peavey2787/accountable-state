@@ -141,7 +141,7 @@ impl Registrar {
         true
     }
 
-    /// Commit `auth` (covering batches and checkpoints through `through_tick`). Returns the
+    /// Commit `auth` (every input batch signed ends by `through_tick`). Returns the
     /// claim's digest, or `None` if not active or too many claims are already waiting.
     pub fn propose(&mut self, auth: Authenticator, through_tick: u64) -> Option<Digest> {
         if self.phase != Phase::Active || self.pending.len() >= MAX_PENDING {

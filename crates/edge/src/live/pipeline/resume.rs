@@ -4,11 +4,12 @@
 //! A silent peer is only ever a suspicion; the grace period just tells the application when to
 //! apply its deterministic exclusion policy.
 use super::config::{PeerEvent, PipeEvent};
-use super::{Pipeline, Stage, Stamped};
+use super::{Pipeline, Stage};
 use crate::live::msg::{Outgoing, PipeMsg};
 use crate::live::resume::{ResumeMsg, SignedProof, MAX_EPOCHS_PER_MSG};
 use crate::{CertifiedEpoch, StateMachine};
 use gv_core::ParticipantId;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -20,6 +21,8 @@ pub(super) struct ResumeState {
     down_since: BTreeMap<ParticipantId, u64>,
     /// When each peer was last asked for epochs, to pace repeated requests.
     asked_at: BTreeMap<ParticipantId, u64>,
+    /// When each peer stuck behind this node was last sent the epochs it lacks.
+    helped_at: BTreeMap<ParticipantId, u64>,
     /// When the outstanding challenge to each peer was (re)sent, to pace repeats.
     challenged_at: BTreeMap<ParticipantId, u64>,
     /// This node started from a restored chain or fetched epochs from a peer: it asks its proven
@@ -27,8 +30,13 @@ pub(super) struct ResumeState {
     catching_up: bool,
 }
 
-/// Ticks between sync requests to the same peer.
+/// Ticks between sync requests (and unasked sync replies) to the same peer.
 const RESYNC_EVERY_TICKS: u64 = 20;
+
+/// Whether `peer` was last dealt with at least [`RESYNC_EVERY_TICKS`] ago.
+fn paced(last: &BTreeMap<ParticipantId, u64>, peer: &ParticipantId, now: u64) -> bool {
+    last.get(peer).is_none_or(|t| now >= t + RESYNC_EVERY_TICKS)
+}
 
 fn nonce() -> [u8; 16] {
     gv_sig::random_32().map_or([0; 16], |r| r[..16].try_into().unwrap_or([0; 16]))
@@ -113,18 +121,30 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     }
 
     fn send(&mut self, peer: ParticipantId, msg: ResumeMsg) {
-        self.outbox.push_back(Stamped {
-            out: Outgoing::to(peer, PipeMsg::Resume(msg)),
-            tick: 0,
-            seq: 0,
-        });
+        self.enqueue_free(Outgoing::to(peer, PipeMsg::Resume(msg)));
     }
 
-    /// A proven peer is working on a tick beyond my verified head: fetch what I am missing
-    /// (rate-limited per peer; the peer's answer is verified like any other).
-    pub(super) fn note_peer_ahead(&mut self, from: ParticipantId, their_tick: u64, now: u64) {
-        if their_tick > self.ws() && self.sync_due(&from, now) && self.is_proven(&from) {
-            self.ask_sync(from, now);
+    /// `from` is working on the epoch starting at `their_tick`. Beyond my verified head: fetch what
+    /// I am missing (rate-limited per peer; the peer's answer is verified like any other). Behind
+    /// it: see [`Self::help_peer_behind`].
+    pub(super) fn note_peer_at(&mut self, from: ParticipantId, their_tick: u64, now: u64) {
+        match their_tick.cmp(&self.ws()) {
+            Ordering::Greater if self.sync_due(&from, now) && self.is_proven(&from) => {
+                self.ask_sync(from, now);
+            }
+            Ordering::Less => self.help_peer_behind(from, their_tick, now),
+            _ => {}
+        }
+    }
+
+    /// A peer still works on an epoch I finished: the signature it waits for was lost. It asks for
+    /// the epoch itself once it hears from me about a later one, so the epochs are sent unasked
+    /// only when I have nothing later to say: my own head has not moved for a while either.
+    fn help_peer_behind(&mut self, peer: ParticipantId, their_tick: u64, now: u64) {
+        let settled = now >= self.advanced_at + RESYNC_EVERY_TICKS;
+        if settled && paced(&self.resume.helped_at, &peer, now) {
+            self.resume.helped_at.insert(peer, now);
+            self.serve_epochs(peer, their_tick);
         }
     }
 
@@ -148,10 +168,7 @@ impl<R: StateMachine + Clone> Pipeline<R> {
     }
 
     fn sync_due(&self, peer: &ParticipantId, now: u64) -> bool {
-        self.resume
-            .asked_at
-            .get(peer)
-            .is_none_or(|t| now >= t + RESYNC_EVERY_TICKS)
+        paced(&self.resume.asked_at, peer, now)
     }
 
     fn ask_sync(&mut self, peer: ParticipantId, now: u64) {

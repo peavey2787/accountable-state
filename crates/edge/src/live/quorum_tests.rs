@@ -3,6 +3,7 @@
 use super::auditor::{AuditEvent, Auditor};
 use super::msg::PipeMsg;
 use crate::audit::{AuditLog, Authenticator, Evidence};
+use crate::fixtures::{batch, EPOCH};
 use crate::quorum::{Acceptor, Cell, QuorumMsg, WitnessSet};
 use gv_core::Roster;
 use gv_sig::SigningKey;
@@ -172,4 +173,34 @@ fn equivocation_needs_certificates_before_it_convicts() {
         l2.sign_authenticator(R, &peer),
     );
     assert!(plain.verify_under(Some(&w.set)).is_err());
+}
+
+/// A new process of player 1 after the disk of the last one was lost: it knows what the witnesses
+/// hold.
+fn restarted(w: &mut Witnesses) -> Auditor {
+    let mut a = auditor(&w.set);
+    a.restore(None, &[], &[]);
+    a.require_anchor_check();
+    w.pump(&mut a, &[0, 1, 2, 3]);
+    assert!(!a.recovery_blocked());
+    a
+}
+
+#[test]
+fn a_restart_signs_again_from_the_last_batch_on_record_not_from_the_last_clock() {
+    let mut w = Witnesses::new(4);
+    let mut first = restarted(&mut w);
+    first.record_my_batch(&batch(&key(1), M, 0, [0; 32], 1, 1));
+    first.on_epoch(500);
+    w.pump(&mut first, &[0, 1, 2, 3]);
+    assert_eq!(released(&mut first).len(), 1);
+
+    let mut second = restarted(&mut w);
+    assert_eq!(second.sign_floor(), u64::from(EPOCH));
+    // It commits a head of its own without signing any batch; the floor is not forgotten.
+    second.test_append(1, vec![1]);
+    second.on_epoch(900);
+    w.pump(&mut second, &[0, 1, 2, 3]);
+    assert_eq!(released(&mut second).len(), 1);
+    assert_eq!(restarted(&mut w).sign_floor(), u64::from(EPOCH));
 }
